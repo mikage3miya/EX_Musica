@@ -1,8 +1,8 @@
-# EX_Musica 数据库详细设计 · 设计稿 2
+# EX_Musica 数据库详细设计 · 设计稿 3
 
-依据 [总体设计 v0.15](../design.md)。已确认整数 ID 与永久 UUID、统一对象登记、核心实体软删除及检索证据分层保存。歌词和时间轴只保留最终外置 LRC。本稿用于核对业务约束和估算磁盘，尚未作为正式迁移发布。[核心库 DDL](core.sql) 和 [缓存库 DDL](cache.sql) 给出各列的类型、默认值、空值、主外键、索引及触发器。脚本只用于新空库。后续采用 SQLAlchemy 2 和 Alembic 维护版本。
+依据 [总体设计 v0.16](../design.md)。已确认整数 ID 与永久 UUID、统一对象登记、核心实体软删除及检索证据分层保存。歌词和时间轴只保留最终外置 LRC。本稿用于核对业务约束和估算磁盘，尚未作为正式迁移发布。[核心库 DDL](core.sql) 和 [缓存库 DDL](cache.sql) 给出各列的类型、默认值、空值、主外键、索引及触发器。核心库 `user_version=2`，缓存库仍为 1。脚本只用于新空库，已有草案库不能直接重跑。旧数据迁移时须复核发行身份，保留原始字段及审核决定，不得将未知版本批量标为已确认。后续采用 SQLAlchemy 2 和 Alembic 维护版本。
 
-**建议继续使用 SQLite。** 单机保留一个需要可靠备份的 `musica.db`，一个可清空重建的 `cache.db`。先不建第三个运行库。约 3,000 张专辑、5 万条收录的模拟结果为核心库 106 MiB、缓存库 105 MiB。长期磁盘规划优先考虑多代快照及原件暂存。
+**建议继续使用 SQLite。** 单机保留一个需要可靠备份的 `musica.db`，一个可清空重建的 `cache.db`。先不建第三个运行库。约 3,000 张专辑、5 万条收录的模拟结果为核心库 121 MiB、缓存库 105 MiB。长期磁盘规划优先考虑多代快照及原件暂存。
 
 ## 1. 哪些数据必须分开
 
@@ -28,7 +28,11 @@ erDiagram
     recordings o|--o{ tracks : appearances
     recordings ||--o{ work_usages : used_as
     works ||--o{ work_usages : uses
+    releases ||--o{ release_events : dates
     releases ||--o{ copies : owned
+    plans ||--o| match_assessments : assesses
+    match_assessments ||--o{ match_evidence : weighs
+    match_assessments ||--o{ track_matches : maps
     libraries ||--o{ copies : stores
     copies ||--o{ files : includes
     files ||--o| audio : parameters
@@ -41,7 +45,7 @@ erDiagram
 
 发行组未知时允许暂缺。仅据标题不能确认相同歌曲，录音和歌曲外键允许待定。已知官方曲目可先建收录，缺文件时保留空缺。文件曾经存在、后来丢失则保留映射和校验基线。
 
-## 2. 核心库的 49 张表
+## 2. 核心库的 53 张表
 
 ### 2.1 公共身份与发行资料
 
@@ -50,7 +54,8 @@ erDiagram
 | objects | id, uuid, kind, revision, created_ms, retired_ms | 统一登记可独立引用的业务对象。内部整数主键、16 字节永久 UUID 唯一。业务子表复用 id，触发器检查类型。软删除保留历史引用。 |
 | libraries | name, root, last_scan_ms | 根目录可离线、重绑。多个音乐库分别有 UUID。 |
 | release_groups | title, original_date | 聚合初回、通常、再版及数字版。原始发行日期保留已知精度。 |
-| releases | group_id, title, album_artist, release_date, edition, media, catalog_no, barcode, label, country, release_type, event_name, expected_discs | 每版一行。专辑名、完整署名照录官方原文。品番、条码可空、可重复。仅确认数字发行才用 Digital Media。 |
+| releases | group_id, identity_status, title, album_artist, release_date, edition, media, catalog_no, barcode, label, country, release_type, event_name, expected_discs | 每版一行。专辑名、完整署名照录官方原文。品番、条码可空、可重复。仅确认数字发行才用 Digital Media。 |
+| release_events | release_id, ordinal, kind, event_date, name, region, source_id | 分开记录首发、实体、数字、委托销售与再次销售。按日期精度保留，名称或日期至少一项已知。 |
 | media | release_id, disc_no, subtitle, catalog_no, expected_tracks | 复合主键为发行版和碟号。整套与单碟品番分开，允许数字版使用逻辑第 1 碟。 |
 | songs | title, original_date | 歌曲本体，关联作词、作曲及同人改编来源。 |
 | recordings | song_id, mix, duration_ms, isrc, vocal_state | 录音及版本。演唱、纯伴奏、对白、未知分开。ISRC 只辅助匹配。 |
@@ -117,7 +122,7 @@ BAN 以录音为界，待定时先用收录，确认归属时在事务中迁移�
 | 表 | 关键字段 | 设计与约束 |
 | --- | --- | --- |
 | track_lrc | copy_id, track_id, lrc_file_id, source_id, origin, text_state, timing_state, locked | 持有曲目的最终外置 LRC 映射。复合外键限制同一副本，每首至多一份，每份只能绑定一首。文件自身使用 files 的 UUID、路径和哈希。 |
-| artworks | copy_id, source_id, file_id, sha256, phash, width, height, status | 保留封面候选与历史来源，每副本至多一张通过的主封面。实际图片在专辑根目录 cover.jpg。 |
+| artworks | copy_id, source_id, file_id, sha256, phash, width, height, scope, status | 保留封面候选与历史来源，每副本至多一张通过的主封面。实际图片在专辑根目录 cover.jpg。 |
 | playlists | name, kind, prompt, query_version, query_json | 固定或智能歌单。智能歌单必须有带版本的条件树，含排序、去重、音质偏好。禁止直接执行模型生成的 SQL。 |
 | playlist_items | playlist_id, list_kind, position, copy_id, track_id | 各自排序保存固定项、手工加入、排除及上次结果。允许人为重复，缺失时保留定位。 |
 
@@ -133,11 +138,14 @@ BAN 以录音为界，待定时先用收录，确认归属时在事务中迁移�
 | --- | --- | --- |
 | inboxes | uuid, root, watch, stable_seconds | 监控目录及就绪等待，默认 120 秒。 |
 | settings | name, value_json | 保存命名模板、默认 FLAC 压缩等级 8、模型与备份配置。凭据另存。 |
-| rules | inbox_id, priority, enabled, rule_json | 导入目录为空时全局适用，内容含条件及动作。版本由 objects.revision 提供。 |
+| rules | inbox_id, priority, enabled, rule_json, approval_seq | 导入目录为空时全局适用，内容含条件及动作。版本由 objects.revision 提供。 |
 | batches | mode, state, created_ms, completed_ms | 预演、保守、标准、验证和恢复批次。 |
-| inputs | batch_id, inbox_id, path_key, rel_path, bytes, mtime_ms, sha256, archive_parent, state | 批次内按来源及逻辑路径唯一，解压成员键含父包路径，分卷在计划中一并引用。 |
-| plans | batch_id, copy_id, target_library, target_dir, snapshot_hash, risk, state, approval_seq, summary_json | 每个预期副本一份方案，提交前可无 copy_id。清单摘要绑定风险、目标、缺曲及预演差异。 |
+| inputs | batch_id, inbox_id, path_key, rel_path, bytes, mtime_ms, sha256, archive_parent, state, original_metadata | 批次内按来源及逻辑路径唯一，解压成员键含父包路径，分卷在计划中一并引用。 |
+| plans | batch_id, copy_id, release_id, target_library, target_dir, snapshot_hash, risk, state, approval_seq, validation_seq, summary_json | 每个预期副本一份方案，提交前可无 copy_id。清单摘要绑定风险、目标、缺曲及预演差异。 |
 | plan_inputs | plan_id, input_id | 多对多，识别同一压缩包拆出多张专辑及共享附件。 |
+| match_assessments | plan_id, release_id, identity_status, snapshot_hash, profile, algorithm, album_score, coverage, runner_up, margin, grouping_ok, tracks_ok, blockers, factors | 一方案一份判断快照。保存分组及逐曲校验结论、阻塞原因、分项和算法版本。 |
+| match_evidence | plan_id, ordinal, candidate_id, layer, field, source_id, input_id, upstream_key, method, verdict, detail | 按层和字段登记正反证。至少关联一个来源或方案内输入。按上游分组去重，保留各条出处。 |
+| track_matches | plan_id, ordinal, release_id, input_id, segment, track_id, score, delta_ms, state | 正式写入前的一对一提案。同一输入子轨和同一官方曲目各最多使用一次。允许缺轨、额外文件及歧义。 |
 | rule_hits | plan_id, rule_id, rule_revision, evidence | 保存本次命中时的规则版本及依据。 |
 | operations | plan_id, step, input_id, action, destination, state, result_hash, recovery_json | 方案内步骤唯一。保留源、暂存、输出、备份引用、切分边界和校验结果。 |
 | jobs | batch_id, target, queue, task, state, dedup_key, priority, attempts, lease_until, input_revision, payload, checkpoint, last_error | 去重键包含任务类型、目标、输入摘要、配置与版本。相同任务重试复用行，主动重跑可加代次。 |
@@ -157,6 +165,34 @@ BAN 以录音为界，待定时先用收录，确认归属时在事务中迁移�
 3. 数据库与文件系统不能一次共同提交。先记录步骤，再写临时文件、校验、落盘，最后在核心库同一事务中更新正式映射、基线、操作状态、决定和待同步项。中断时比对已记录哈希再续作。文件失踪或盘符离线不得清空记录，外部改动未确认前保留旧哈希。
 4. Strata 阶段先保存检索结果与音频任务输入，卸载并验证释放显存，再按依赖加载音频模型。租约转移时校验代次，防止旧进程提交。调度记录不能替代主力机实际显存检查。
 5. 每周和每月分别保留最近 8、6 份快照，恢复包随周期快照和指定事件生成。决定流水兼作待导出日志。按各目的地游标增量写 JSONL，按 UUID 幂等重放并检查缺号。全库恢复包保存关系、证据、规则、歌单和决定，单份 `.musica.json` 只导出直接相关子集。临时原件 30 天后仅提醒。音乐文件长期备份使用外部软件，EX_Musica 保存校验基线并报告缺失。
+
+### 2.7 分层匹配与版本未定的约束
+
+对应[总体设计第 5.4～5.6 节](../design.md#54-专辑识别与证据)。建档先创建草案方案，逐步补齐来源、候选、拟归档发行、评估及映射。在批准、执行及最终提交时，触发器通过 `eligible_plans` 视图复检。视图只用于当下放行判断，历史决定以当时快照为准。
+
+**发行身份**
+
+| identity_status | 约束及用途 |
+| --- | --- |
+| provisional | 默认状态，专辑尚未确认。不得批准归档。仅在需要实体承载临时曲目时建立。 |
+| unresolved | 专辑确定，具体发行版无法区分。必须有发行组，使用独立暂定记录承载共用曲序，保留全部真实候选。 |
+| confirmed | 已确定具体发行版本。允许无品番，例如社团已确认的同人盘。 |
+
+SQL 限制未定或暂存记录的版名、介质、条码、整套及单碟品番为空。主封面仅可标记为现有保留 `existing` 或已核实共用 `shared`，禁止新采纳 `edition` 和 `unknown`。未定版本之间不得仅凭同组互相合并。共享字段的真实性及路径、标签、封面处理由应用复核，未核实的日期及展会留空。后续定版时先构造逐曲迁移预览，连同歌单、锁定、LRC 和屏蔽关系在事务中迁移。保留旧映射和决定摘要，旧方案不自动复用。
+
+**证据与评分**
+
+1. `inputs.rel_path` 和 `archive_parent` 保存原目录及包层级，`original_metadata` 只记必要标签摘要和来源。`candidates.target` 绑定方案，分别记录发行组、版本、曲目及字段候选的稳定标识、适用范围和结果。保留反证及未采纳版本，材料按 UUID 导出。
+2. `match_evidence.layer` 对应 grouping、album、edition、track、field。`upstream_key` 用原始公告、来源条目或同批标签生成依据的稳定键。`detail` 保存核实值、定位、OCR 置信信息及反证摘要。程序按字段核对事件及独立来源，同源转载不得重复加权。
+3. `profile` 取 commercial 或 doujin。`factors` 保存各项权重、可用性、相似度、证据索引和候选比较结果。`album_score`、`coverage`、`runner_up` 使用 0～1。次名为另一发行组，缺失时分差为 NULL。L3 不沿用 L2 评分。`track_matches.segment` 单文件默认为 0，整轨用逻辑子轨序号，备选解保存在候选中。`tracks_ok` 表示已有音轨对应可靠，缺曲另行处理。
+4. `blockers` 保存尚未解决的阻塞项。应用核实原件是否完整、是否混入其他专辑、是否存在品番冲突、同规格副本、来源不明、锁定或路径冲突。物理写入前按实际输入、目标、识别状态、匹配方案、风险及算法重算摘要。新评估使用新方案，旧决定不得跨方案使用。
+
+**授权与复核**
+
+- 保守模式须人工确认。人工决定以方案为目标，`actor=user`，动作分别为 `approve_plan` 或 `accept_unresolved`，`change_json.snapshot` 为清单摘要的大写十六进制。缺曲等黄色项必须显式记录接受范围，应用核对决定内容。红色、尚未解决的橙色问题和有阻塞项的方案不能执行。
+- 标准模式自动放行要求绿色、已采纳的专辑支持证据、匹配度至少 0.95、覆盖率至少 0.65、分差至少 0.10、完整逐曲映射，无未决问题。缺可比较次名时先人工复核。门槛为待校准初值，调整时同步更新数据库约束、算法版本和验收样本。
+- 未定版本额外要求 `validation_seq` 引用该库该策略最近一次有效的用户决定 `enable_unresolved_auto`。`field` 保存策略，`change_json` 包含 `validated=true`、`algorithm` 及验收报告引用。应用核实验收记录，SQL 复查标记与算法。新授权、`disable_unresolved_auto` 或撤销使旧授权失效。保守模式仍需逐方案人工接受。单纯切换标准模式、可信度高或规则命中均不能替代授权。
+- 通用规则先建停用草案，显式批准后以 `approve_rule` 决定启用，保存适用范围、条件及版本。调整规则或扩大范围需新批准。撤销时同事务停用，执行前重核当前规则版本及撤销状态。历史个案决定不会自行升级为通用规则。
 
 ## 3. 缓存库与常用检索
 
@@ -216,27 +252,29 @@ ORDER BY t.disc_no,t.track_no;
 
 | 阶段 | 300 张 / 5,000 条 | 3,000 张 / 50,000 条 |
 | --- | ---: | ---: |
-| 核心库，发行、录音、文件、标签、署名和部分审核 | 9.74 MiB | 95.14 MiB |
-| 核心库，加外置 LRC 文件记录、映射及审核状态 | 10.76 MiB | 105.64 MiB |
-| 缓存库，检索文本 | 0.95 MiB | 9.16 MiB |
-| 缓存库，加全文索引 | 1.27 MiB | 12.38 MiB |
-| 缓存库，再加指纹 | 8.03 MiB | 80.05 MiB |
-| 缓存库，再加响应 | 10.55 MiB | 105.30 MiB |
+| 核心库，发行、录音、文件、标签、署名和部分审核 | 9.80 MiB | 95.19 MiB |
+| 核心库，加外置 LRC 文件记录、映射及审核状态 | 10.81 MiB | 105.68 MiB |
+| 核心库，加输入、匹配、候选证据及发行事件 | 12.30 MiB | 120.94 MiB |
+| 缓存库，检索文本 | 0.95 MiB | 9.18 MiB |
+| 缓存库，加全文索引 | 1.27 MiB | 12.39 MiB |
+| 缓存库，再加指纹 | 8.04 MiB | 80.11 MiB |
+| 缓存库，再加响应 | 10.57 MiB | 105.35 MiB |
 
 **测量假设**
 
 - 每张约 16.7 条收录，每版一份分轨收藏，每条对应独立歌曲、录音、音频文件，3 项署名、1 份约 340 字节标签快照、2 项字段状态，20% 有作品用途，10% 有一条审核记录。
-- 60% 的收录具有独立 LRC。仅模拟文件清单、哈希、映射、来源类型和审核状态。5 万条收录中的 3 万份 LRC 约增加 10.50 MiB。歌词行数和时间轴精度不增加核心库的行数。
+- 60% 的收录具有独立 LRC。仅模拟文件清单、哈希、映射、来源类型和审核状态。5 万条收录中的 3 万份 LRC 约增加 10.49 MiB。歌词行数和时间轴精度不增加核心库的行数。
+- 每张专辑一条方案、一份匹配评估、一个发行事件和三份轻量候选及证据。每首增加原始输入、方案引用及逐曲匹配记录。5 万条收录共增加约 15.26 MiB。没有模拟实际网页响应全文、图像或 OCR 原图入库。
 - 每条收录一份规范化文本及 1 KiB 模拟指纹，每张专辑一份 8 KiB 模拟响应。模拟文本重复度较高，真实来源数量及全文索引增长需另测。
-- 上表已含索引。通过在内存副本中移除显式创建的索引估算其占用，核心库约 1.46 / 14.19 MiB 属于此类索引。该分项不含自动索引。
+- 上表已含索引。通过在内存副本中移除显式创建的索引估算其占用，核心库约 1.61 / 15.51 MiB 属于此类索引。该分项不含自动索引。
 - 未模拟大量候选、历史任务、原件备份清单、海量附件、长期改签或碎片。实际音频、封面、LRC、临时音频、模型、WAL 峰值及备份另算。每额外保留 5 万份 4 KiB 的审核证据，仅载荷就增加约 195 MiB。
 
-| 规模 | 核心库含 LRC 元数据 | 同比例缓存 | 14 份未压缩周期快照 |
+| 规模 | 核心库含 LRC 元数据及匹配记录 | 同比例缓存 | 14 份未压缩周期快照 |
 | --- | ---: | ---: | ---: |
-| 1,000 张、约 1.67 万条 | 35 MiB | 35 MiB | 0.48 GiB |
-| 3,000 张、5 万条 | 106 MiB | 105 MiB | 1.44 GiB |
-| 10,000 张、约 16.7 万条 | 352 MiB | 351 MiB | 4.81 GiB |
-| 30,000 张、50 万条 | 1.03 GiB | 1.03 GiB | 14.44 GiB |
+| 1,000 张、约 1.67 万条 | 40 MiB | 35 MiB | 0.55 GiB |
+| 3,000 张、5 万条 | 121 MiB | 105 MiB | 1.65 GiB |
+| 10,000 张、约 16.7 万条 | 403 MiB | 351 MiB | 5.51 GiB |
+| 30,000 张、50 万条 | 1.18 GiB | 1.03 GiB | 16.53 GiB |
 
 除 3,000 张外，上表按相同密度线性推算。按周 8 份、按月 6 份，假设 14 份均独立且等大，缓存不备份。同一快照兼属两个周期时实际占用可下降。取消小时和每日定时备份，继续即时导出人工决定。迁移前、批量操作前、手动快照、恢复包及日志单独计算。原件暂存按实际处理文件的体积估算。
 
@@ -250,6 +288,6 @@ py -3 docs/database/measure.py 5000
 py -3 docs/database/measure.py 50000
 ```
 
-[约束示例](check.py) 用内存库测试 22 个无效写入，另验证正常提交、同规格及相同哈希并存、相邻 CUE 区间、解除后重新 BAN。容量测试只创建临时数据库，显式索引测量使用额外内存副本。主力机仍需验证 FTS5、真实日文短词命中、批量写入、并发备份和恢复。
+[约束示例](check.py) 用内存库测试 51 个无效写入，另验证正常提交、同规格及相同哈希并存、相邻 CUE 区间、解除后重新 BAN、首次人工接受、验证后商业及同人策略分别放行、撤销后拦截和规则审批。容量测试只创建临时数据库，显式索引测量使用额外内存副本。主力机仍需验证 FTS5、真实日文短词命中、批量写入、并发备份和恢复。
 
 建议首批开发先跑通发行、收录、持有映射、文件校验、审核及恢复流水，再接关系检索与 M3U8，最后接入检索、歌词及 GPU 队列。正式迁移前补齐跨表状态迁移测试、并发锁定、旧任务失效、审核授权、断电恢复及侧车文件往返测试。

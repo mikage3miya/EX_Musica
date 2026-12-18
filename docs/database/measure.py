@@ -51,8 +51,8 @@ def measure(db, n, cache):
 
     add("library",0,"INSERT INTO libraries(id,name) SELECT @,'音楽'",1)
     add("release_group",1,"INSERT INTO release_groups SELECT @,'星の音楽集 '||i,'2025-01-01'",a)
-    add("release",2,"""INSERT INTO releases(id,group_id,title,album_artist,release_date,catalog_no,expected_discs)
-        SELECT @,#+i,'星の音楽集 '||i,'星野ユイ','2025-01-01','EX-'||i,1""",a)
+    add("release",2,"""INSERT INTO releases(id,group_id,title,album_artist,release_date,catalog_no,expected_discs,identity_status)
+        SELECT @,#+i,'星の音楽集 '||i,'星野ユイ','2025-01-01','EX-'||i,1,'confirmed'""",a)
     q("INSERT INTO media SELECT 2*?+album,1,NULL,NULL,count(*) FROM seq GROUP BY album",(n,))
     add("copy",3,"""INSERT INTO copies(id,library_id,release_id,rel_dir,path_key,spec)
         SELECT @,1,2*#+i,'2025/01/[20250101] 星野ユイ - 星の音楽集 '||i,
@@ -88,6 +88,29 @@ def measure(db, n, cache):
         SELECT 3*?+album,7*?+i,14*?+i,'web','human','auto'
         FROM seq WHERE i<=?""",(n,n,n,v))
     report(db, "+ external LRC metadata")
+    add("batch",15,"INSERT INTO batches SELECT @,'conservative','open',1800000000000,NULL",1)
+    q("INSERT INTO inboxes VALUES(1,randomblob(16),'Inbox',1,120)")
+    q("""INSERT INTO inputs(id,batch_id,inbox_id,path_key,rel_path,bytes,mtime_ms,sha256,state,original_metadata)
+        SELECT i,15*?+1,1,album||'/'||pos,album||'/'||pos||'.flac',25600000,1800000000000,
+               randomblob(32),'ready',json_object('title','空を見上げて '||i) FROM seq""",(n,))
+    add("plan",16,"""INSERT INTO plans(id,batch_id,target_library,target_dir,snapshot_hash,risk,state,summary_json,release_id)
+        SELECT @,15*#+1,1,'2025/01/'||i,randomblob(32),'green','draft','{}',2*#+i""",a)
+    q("INSERT INTO plan_inputs SELECT 16*?+album,i FROM seq",(n,))
+    q("""INSERT INTO match_assessments(plan_id,release_id,snapshot_hash,profile,algorithm,album_score,
+        coverage,runner_up,identity_status,grouping_ok,tracks_ok,blockers,factors)
+        SELECT id,release_id,snapshot_hash,'commercial','v1',0.98,0.85,0.5,'confirmed',1,1,'[]',
+               json_object('titles',1,'duration',0.95) FROM plans""")
+    q("""INSERT INTO track_matches SELECT 16*?+album,pos,2*?+album,i,0,7*?+i,0.99,0,'matched'
+        FROM seq""",(n,n,n))
+    q("INSERT INTO release_events SELECT id,0,'physical',release_date,NULL,'JP',NULL FROM releases")
+    for j in range(3):
+        add("candidate",17+j,f"""INSERT INTO candidates(id,target,domain,payload,state)
+            SELECT @,16*#+i,'album',json_object('title','星の音楽集 '||i,'rank',{j+1}),'new'""",a)
+        q("""INSERT INTO match_evidence
+            SELECT 16*?+i,?,?+i,'album','title',NULL,
+            (SELECT min(input_id) FROM plan_inputs WHERE plan_id=16*?+i),
+            'file:'||i,'tag','support','{}' FROM seq WHERE i<=?""",(n,j,(17+j)*n,n,a))
+    report(db, "+ recognition and inputs")
     if q("PRAGMA foreign_key_check").fetchone() or q("PRAGMA integrity_check").fetchone()!=("ok",):
         raise RuntimeError("integrity check failed")
     # Measure named secondary indexes only. Never change the original test database.

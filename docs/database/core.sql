@@ -1,4 +1,4 @@
--- EX_Musica physical design draft 2. Run once on an EMPTY musica.db.
+-- EX_Musica physical design draft 3. Run once on an EMPTY musica.db.
 -- Enable foreign keys on every connection. All timestamps are UTC epoch ms.
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -25,11 +25,17 @@ CREATE TABLE releases (
  title TEXT NOT NULL, album_artist TEXT, release_date TEXT, edition TEXT, media TEXT,
  catalog_no TEXT, barcode TEXT, label TEXT, country TEXT, release_type TEXT,
  event_name TEXT, expected_discs INTEGER CHECK(expected_discs>0),
+ identity_status TEXT NOT NULL DEFAULT 'provisional'
+ CHECK(identity_status IN ('provisional','unresolved','confirmed')),
+ CHECK(identity_status<>'unresolved' OR group_id IS NOT NULL),
+ CHECK(identity_status='confirmed' OR
+       (edition IS NULL AND catalog_no IS NULL AND barcode IS NULL AND media IS NULL)),
  CHECK(release_date IS NULL OR release_date GLOB '[0-9][0-9][0-9][0-9]' OR
  release_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]' OR
  release_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
 ) STRICT;
 CREATE INDEX releases_group ON releases(group_id);
+CREATE INDEX pending_editions ON releases(group_id,id) WHERE identity_status='unresolved';
 CREATE INDEX releases_catalog ON releases(catalog_no) WHERE catalog_no IS NOT NULL;
 CREATE TABLE media (
  release_id INTEGER NOT NULL REFERENCES releases, disc_no INTEGER NOT NULL CHECK(disc_no>0),
@@ -161,6 +167,13 @@ CREATE TABLE sources (
  id INTEGER PRIMARY KEY, provider TEXT NOT NULL, item_key TEXT NOT NULL, url TEXT, fetched_ms INTEGER NOT NULL,
  UNIQUE(provider,item_key)
 ) STRICT;
+-- Separate dates for the same product. Dates retain the precision of the source.
+CREATE TABLE release_events (
+ release_id INTEGER NOT NULL REFERENCES releases, ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+ kind TEXT NOT NULL CHECK(kind IN ('debut','physical','digital','consignment','resale')),
+ event_date TEXT, name TEXT, region TEXT, source_id INTEGER REFERENCES sources,
+ CHECK(event_date IS NOT NULL OR name IS NOT NULL), PRIMARY KEY(release_id,ordinal)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE candidates (
  id INTEGER PRIMARY KEY REFERENCES objects, target INTEGER NOT NULL REFERENCES objects,
  domain TEXT NOT NULL, source_id INTEGER REFERENCES sources, payload TEXT NOT NULL CHECK(json_valid(payload)),
@@ -181,6 +194,7 @@ CREATE TABLE decisions (
  reverses INTEGER REFERENCES decisions(seq)
 ) STRICT;
 CREATE INDEX decision_history ON decisions(target,seq);
+CREATE INDEX decision_reversals ON decisions(reverses) WHERE reverses IS NOT NULL;
 CREATE TRIGGER decisions_keep BEFORE DELETE ON decisions BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER decisions_immutable BEFORE UPDATE ON decisions BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TABLE bans (
@@ -209,6 +223,7 @@ CREATE TABLE artworks (
  id INTEGER PRIMARY KEY REFERENCES objects, copy_id INTEGER NOT NULL REFERENCES copies, source_id INTEGER REFERENCES sources,
  file_id INTEGER, sha256 BLOB NOT NULL CHECK(length(sha256)=32), phash BLOB, width INTEGER CHECK(width>0),
  height INTEGER CHECK(height>0), status TEXT NOT NULL CHECK(status IN ('candidate','approved','rejected','previous')),
+ scope TEXT NOT NULL DEFAULT 'unknown' CHECK(scope IN ('unknown','existing','shared','edition')),
  FOREIGN KEY(file_id,copy_id) REFERENCES files(id,copy_id), CHECK(status<>'approved' OR file_id IS NOT NULL)
 ) STRICT;
 CREATE UNIQUE INDEX approved_art ON artworks(copy_id) WHERE status='approved';
@@ -230,8 +245,21 @@ CREATE TABLE inboxes (
 ) STRICT;
 CREATE TABLE rules (
  id INTEGER PRIMARY KEY REFERENCES objects, inbox_id INTEGER REFERENCES inboxes, priority INTEGER NOT NULL,
- enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), rule_json TEXT NOT NULL CHECK(json_valid(rule_json))
+ enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), rule_json TEXT NOT NULL CHECK(json_valid(rule_json)),
+ approval_seq INTEGER REFERENCES decisions, CHECK(enabled=0 OR approval_seq IS NOT NULL)
 ) STRICT;
+CREATE TRIGGER approve_rule_insert BEFORE INSERT ON rules
+WHEN NEW.enabled=1 AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.seq=NEW.approval_seq
+ AND d.target=NEW.id AND d.action='approve_rule' AND d.actor='user'
+ AND NOT EXISTS(SELECT 1 FROM decisions u WHERE u.reverses=d.seq))
+BEGIN SELECT RAISE(ABORT,'rule not approved'); END;
+CREATE TRIGGER approve_rule_update BEFORE UPDATE ON rules
+WHEN NEW.enabled=1 AND ((NEW.rule_json<>OLD.rule_json OR NEW.inbox_id IS NOT OLD.inbox_id)
+ AND NEW.approval_seq IS OLD.approval_seq OR NOT EXISTS(
+ SELECT 1 FROM decisions d WHERE d.seq=NEW.approval_seq AND d.target=NEW.id
+ AND d.action='approve_rule' AND d.actor='user'
+ AND NOT EXISTS(SELECT 1 FROM decisions u WHERE u.reverses=d.seq)))
+BEGIN SELECT RAISE(ABORT,'rule not approved'); END;
 CREATE TABLE settings (
  name TEXT PRIMARY KEY, value_json TEXT NOT NULL CHECK(json_valid(value_json))
 ) STRICT, WITHOUT ROWID;
@@ -243,6 +271,7 @@ CREATE TABLE inputs (
  id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL REFERENCES batches, inbox_id INTEGER NOT NULL REFERENCES inboxes,
  path_key TEXT NOT NULL, rel_path TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0), mtime_ms INTEGER NOT NULL,
  sha256 BLOB CHECK(length(sha256)=32), archive_parent INTEGER REFERENCES inputs, state TEXT NOT NULL,
+ original_metadata TEXT CHECK(json_valid(original_metadata)),
  UNIQUE(batch_id,inbox_id,path_key)
 ) STRICT;
 CREATE TABLE plans (
@@ -250,6 +279,7 @@ CREATE TABLE plans (
  target_library INTEGER NOT NULL REFERENCES libraries, target_dir TEXT NOT NULL, snapshot_hash BLOB NOT NULL CHECK(length(snapshot_hash)=32),
  risk TEXT NOT NULL CHECK(risk IN ('green','yellow','orange','red')), state TEXT NOT NULL,
  approval_seq INTEGER REFERENCES decisions, summary_json TEXT NOT NULL CHECK(json_valid(summary_json)),
+ release_id INTEGER REFERENCES releases, validation_seq INTEGER REFERENCES decisions,
  CHECK(state NOT IN ('approved','executing','committed') OR
  (risk<>'red' AND (risk='green' OR approval_seq IS NOT NULL)))
 ) STRICT;
@@ -264,6 +294,48 @@ CREATE TABLE plan_inputs (
  PRIMARY KEY(plan_id,input_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX shared_input ON plan_inputs(input_id);
+-- One reproducible assessment per plan. Re-scoring creates a new plan.
+CREATE TABLE match_assessments (
+ plan_id INTEGER PRIMARY KEY REFERENCES plans, release_id INTEGER NOT NULL REFERENCES releases,
+ snapshot_hash BLOB NOT NULL CHECK(length(snapshot_hash)=32),
+ profile TEXT NOT NULL CHECK(profile IN ('commercial','doujin')), algorithm TEXT NOT NULL,
+ album_score REAL CHECK(album_score BETWEEN 0 AND 1), coverage REAL NOT NULL CHECK(coverage BETWEEN 0 AND 1),
+ runner_up REAL CHECK(runner_up BETWEEN 0 AND 1),
+ margin REAL GENERATED ALWAYS AS (round(album_score-runner_up,8)) VIRTUAL,
+ identity_status TEXT NOT NULL CHECK(identity_status IN ('provisional','unresolved','confirmed')),
+ grouping_ok INTEGER NOT NULL CHECK(grouping_ok IN (0,1)),
+ tracks_ok INTEGER NOT NULL CHECK(tracks_ok IN (0,1)),
+ blockers TEXT NOT NULL CHECK(json_valid(blockers) AND json_type(blockers)='array'),
+ factors TEXT NOT NULL CHECK(json_valid(factors) AND json_type(factors)='object'),
+ CHECK(coverage>0 OR album_score IS NULL), UNIQUE(plan_id,release_id)
+) STRICT;
+CREATE TABLE match_evidence (
+ plan_id INTEGER NOT NULL REFERENCES match_assessments, ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+ candidate_id INTEGER NOT NULL REFERENCES candidates, layer TEXT NOT NULL
+ CHECK(layer IN ('grouping','album','edition','track','field')),
+ field TEXT NOT NULL, source_id INTEGER REFERENCES sources, input_id INTEGER,
+ upstream_key TEXT NOT NULL CHECK(length(upstream_key)>0),
+ method TEXT NOT NULL, verdict TEXT NOT NULL CHECK(verdict IN ('support','contradict','neutral')),
+ detail TEXT NOT NULL CHECK(json_valid(detail)),
+ PRIMARY KEY(plan_id,ordinal), FOREIGN KEY(plan_id,input_id) REFERENCES plan_inputs,
+ CHECK(input_id IS NOT NULL OR source_id IS NOT NULL)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX evidence_groups ON match_evidence(plan_id,layer,field,upstream_key);
+CREATE INDEX evidence_candidate ON match_evidence(candidate_id);
+-- The proposed one-to-one assignment, including unmatched segments and missing tracks.
+CREATE TABLE track_matches (
+ plan_id INTEGER NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), release_id INTEGER NOT NULL,
+ input_id INTEGER, segment INTEGER NOT NULL DEFAULT 0 CHECK(segment>=0),
+ track_id INTEGER, score REAL CHECK(score BETWEEN 0 AND 1), delta_ms INTEGER,
+ state TEXT NOT NULL CHECK(state IN ('matched','ambiguous','extra','missing')),
+ PRIMARY KEY(plan_id,ordinal), UNIQUE(plan_id,input_id,segment), UNIQUE(plan_id,track_id),
+ FOREIGN KEY(plan_id,release_id) REFERENCES match_assessments(plan_id,release_id),
+ FOREIGN KEY(plan_id,input_id) REFERENCES plan_inputs,
+ FOREIGN KEY(track_id,release_id) REFERENCES tracks(id,release_id),
+ CHECK((state IN ('matched','ambiguous') AND input_id IS NOT NULL AND track_id IS NOT NULL)
+    OR (state='extra' AND input_id IS NOT NULL AND track_id IS NULL)
+    OR (state='missing' AND input_id IS NULL AND track_id IS NOT NULL))
+) STRICT, WITHOUT ROWID;
 CREATE TABLE operations (
  id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL REFERENCES plans, step INTEGER NOT NULL, input_id INTEGER REFERENCES inputs,
  action TEXT NOT NULL, destination TEXT, state TEXT NOT NULL, result_hash BLOB CHECK(length(result_hash)=32),
@@ -419,16 +491,79 @@ BEGIN SELECT RAISE(ABORT,'expected LRC file'); END;
 CREATE TRIGGER lrc_type_UPDATE BEFORE UPDATE ON track_lrc
 WHEN (SELECT kind FROM files WHERE id=NEW.lrc_file_id) IS NOT 'lrc'
 BEGIN SELECT RAISE(ABORT,'expected LRC file'); END;
-CREATE TRIGGER check_plans_INSERT BEFORE INSERT ON plans BEGIN
- SELECT CASE WHEN NEW.state IN ('approved','executing','committed') AND EXISTS(
- SELECT 1 FROM batches WHERE id=NEW.batch_id AND (mode='dry_run' OR (mode='conservative' AND NEW.approval_seq IS NULL)))
- THEN RAISE(ABORT,'batch not authorized') END;
-END;
-CREATE TRIGGER check_plans_UPDATE BEFORE UPDATE ON plans BEGIN
- SELECT CASE WHEN NEW.state IN ('approved','executing','committed') AND EXISTS(
- SELECT 1 FROM batches WHERE id=NEW.batch_id AND (mode='dry_run' OR (mode='conservative' AND NEW.approval_seq IS NULL)))
- THEN RAISE(ABORT,'batch not authorized') END;
-END;
+-- Evaluate the same gates on approval, execution and commit. Never infer validation
+-- from standard mode alone. NULL scores and missing competitors cannot pass automatically.
+CREATE VIEW eligible_plans AS
+SELECT p.id FROM plans p JOIN batches b ON b.id=p.batch_id
+JOIN releases r ON r.id=p.release_id
+JOIN match_assessments a ON a.plan_id=p.id AND a.release_id=r.id
+ AND a.snapshot_hash=p.snapshot_hash AND a.identity_status=r.identity_status
+WHERE b.mode IN ('conservative','standard') AND r.identity_status<>'provisional'
+ AND (p.copy_id IS NULL OR EXISTS(SELECT 1 FROM copies c WHERE c.id=p.copy_id
+      AND c.library_id=p.target_library AND c.release_id=r.id))
+ AND p.risk IN ('green','yellow') AND a.grouping_ok=1 AND a.tracks_ok=1
+ AND json_array_length(a.blockers)=0
+ AND NOT EXISTS(SELECT 1 FROM track_matches m WHERE m.plan_id=p.id AND m.state IN ('extra','ambiguous'))
+ AND (
+   EXISTS(SELECT 1 FROM decisions d WHERE d.seq=p.approval_seq AND d.target=p.id
+      AND d.actor='user' AND d.action=CASE r.identity_status
+         WHEN 'unresolved' THEN 'accept_unresolved' ELSE 'approve_plan' END
+      AND json_extract(d.change_json,'$.snapshot')=hex(p.snapshot_hash)
+      AND NOT EXISTS(SELECT 1 FROM decisions undo WHERE undo.reverses=d.seq))
+   OR (p.approval_seq IS NULL AND b.mode='standard' AND p.risk='green'
+      AND a.album_score>=0.95 AND a.coverage>=0.65 AND a.margin>=0.10
+      AND EXISTS(SELECT 1 FROM match_evidence e JOIN candidates k ON k.id=e.candidate_id
+         WHERE e.plan_id=p.id AND e.layer='album' AND e.verdict='support'
+           AND k.target=p.id AND k.state='accepted')
+      AND EXISTS(SELECT 1 FROM track_matches m WHERE m.plan_id=p.id AND m.state='matched')
+      AND NOT EXISTS(SELECT 1 FROM track_matches m WHERE m.plan_id=p.id AND m.state='missing')
+      AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.release_id=r.id
+         AND NOT EXISTS(SELECT 1 FROM track_matches m WHERE m.plan_id=p.id AND m.track_id=t.id))
+      AND (r.identity_status='confirmed' OR EXISTS(
+        SELECT 1 FROM decisions v WHERE v.seq=p.validation_seq AND v.target=p.target_library
+          AND v.actor='user' AND v.action='enable_unresolved_auto' AND v.field=a.profile
+          AND json_extract(v.change_json,'$.algorithm')=a.algorithm
+          AND json_extract(v.change_json,'$.validated')=1
+          AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.reverses=v.seq OR
+            (d.target=v.target AND d.field=v.field AND d.seq>v.seq AND d.actor='user'
+             AND d.action IN ('enable_unresolved_auto','disable_unresolved_auto')))
+      ))
+   )
+ );
+CREATE TRIGGER check_plans_INSERT BEFORE INSERT ON plans
+WHEN NEW.state IN ('approved','executing','committed')
+BEGIN SELECT RAISE(ABORT,'draft and assessment required'); END;
+CREATE TRIGGER check_plans_UPDATE AFTER UPDATE ON plans
+WHEN NEW.state IN ('approved','executing','committed') AND NOT EXISTS(
+ SELECT 1 FROM eligible_plans WHERE id=NEW.id)
+BEGIN SELECT RAISE(ABORT,'batch not authorized'); END;
+
+CREATE TRIGGER disc_edition_insert BEFORE INSERT ON media
+WHEN NEW.catalog_no IS NOT NULL AND (SELECT identity_status FROM releases WHERE id=NEW.release_id)<>'confirmed'
+BEGIN SELECT RAISE(ABORT,'unverified disc catalog'); END;
+CREATE TRIGGER disc_edition_update BEFORE UPDATE ON media
+WHEN NEW.catalog_no IS NOT NULL AND (SELECT identity_status FROM releases WHERE id=NEW.release_id)<>'confirmed'
+BEGIN SELECT RAISE(ABORT,'unverified disc catalog'); END;
+CREATE TRIGGER art_scope_insert BEFORE INSERT ON artworks
+WHEN NEW.status='approved' AND NEW.scope NOT IN ('shared','existing') AND EXISTS(
+ SELECT 1 FROM copies c JOIN releases r ON r.id=c.release_id
+ WHERE c.id=NEW.copy_id AND r.identity_status<>'confirmed')
+BEGIN SELECT RAISE(ABORT,'unverified artwork'); END;
+CREATE TRIGGER art_scope_update BEFORE UPDATE ON artworks
+WHEN NEW.status='approved' AND NEW.scope NOT IN ('shared','existing') AND EXISTS(
+ SELECT 1 FROM copies c JOIN releases r ON r.id=c.release_id
+ WHERE c.id=NEW.copy_id AND r.identity_status<>'confirmed')
+BEGIN SELECT RAISE(ABORT,'unverified artwork'); END;
+CREATE TRIGGER release_scope BEFORE UPDATE OF identity_status ON releases
+WHEN NEW.identity_status<>'confirmed' AND (
+ EXISTS(SELECT 1 FROM media WHERE release_id=NEW.id AND catalog_no IS NOT NULL)
+ OR EXISTS(SELECT 1 FROM artworks a JOIN copies c ON c.id=a.copy_id
+           WHERE c.release_id=NEW.id AND a.status='approved' AND a.scope NOT IN ('shared','existing')))
+BEGIN SELECT RAISE(ABORT,'review edition metadata first'); END;
+CREATE TRIGGER copy_scope BEFORE UPDATE OF release_id ON copies
+WHEN (SELECT identity_status FROM releases WHERE id=NEW.release_id)<>'confirmed' AND EXISTS(
+ SELECT 1 FROM artworks WHERE copy_id=NEW.id AND status='approved' AND scope NOT IN ('shared','existing'))
+BEGIN SELECT RAISE(ABORT,'review edition artwork first'); END;
 
 CREATE TRIGGER check_file_audio BEFORE INSERT ON audio
 WHEN (SELECT kind FROM files WHERE id=NEW.file_id) IS NOT 'audio'
@@ -456,5 +591,5 @@ BEGIN SELECT RAISE(ABORT,'invalid hierarchy endpoints'); END;
 CREATE TRIGGER cue_type_UPDATE BEFORE UPDATE ON copy_tracks
 WHEN NEW.cue_file_id IS NOT NULL AND (SELECT kind FROM files WHERE id=NEW.cue_file_id) IS NOT 'cue'
 BEGIN SELECT RAISE(ABORT,'not cue'); END;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 COMMIT;
