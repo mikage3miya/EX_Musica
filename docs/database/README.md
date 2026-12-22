@@ -1,8 +1,8 @@
-# EX_Musica 数据库详细设计 · 设计稿 3
+# EX_Musica 数据库详细设计 · 设计稿 4
 
-依据 [总体设计 v0.16](../design.md)。已确认整数 ID 与永久 UUID、统一对象登记、核心实体软删除及检索证据分层保存。歌词和时间轴只保留最终外置 LRC。本稿用于核对业务约束和估算磁盘，尚未作为正式迁移发布。[核心库 DDL](core.sql) 和 [缓存库 DDL](cache.sql) 给出各列的类型、默认值、空值、主外键、索引及触发器。核心库 `user_version=2`，缓存库仍为 1。脚本只用于新空库，已有草案库不能直接重跑。旧数据迁移时须复核发行身份，保留原始字段及审核决定，不得将未知版本批量标为已确认。后续采用 SQLAlchemy 2 和 Alembic 维护版本。
+依据 [总体设计 v0.17](../design.md)。已确认整数 ID 与永久 UUID、统一对象登记、核心实体软删除及检索证据分层保存。歌词和时间轴只保留最终外置 LRC。本稿用于核对业务约束和估算磁盘，尚未作为正式迁移发布。[核心库 DDL](core.sql) 和 [缓存库 DDL](cache.sql) 给出各列的类型、默认值、空值、主外键、索引及触发器。核心库 `user_version=3`，缓存库仍为 1。脚本只用于新空库，已有草案库不能直接重跑。旧数据迁移时须复核发行身份，保留原始字段及审核决定，不得将未知版本批量标为已确认。后续采用 SQLAlchemy 2 和 Alembic 维护版本。
 
-**建议继续使用 SQLite。** 单机保留一个需要可靠备份的 `musica.db`，一个可清空重建的 `cache.db`。先不建第三个运行库。约 3,000 张专辑、5 万条收录的模拟结果为核心库 121 MiB、缓存库 105 MiB。长期磁盘规划优先考虑多代快照及原件暂存。
+**建议继续使用 SQLite。** 单机保留一个需要可靠备份的 `musica.db`，一个可清空重建的 `cache.db`。先不建第三个运行库。约 3,000 张专辑、5 万条收录的模拟结果为核心库 124 MiB、缓存库 105 MiB。长期磁盘规划优先考虑多代快照及原件暂存。
 
 ## 1. 哪些数据必须分开
 
@@ -32,6 +32,13 @@ erDiagram
     releases ||--o{ copies : owned
     plans ||--o| match_assessments : assesses
     match_assessments ||--o{ match_evidence : weighs
+    sources o|--o{ evidence : supplies
+    evidence ||--o{ evidence_archives : selected
+    evidence ||--o{ candidate_evidence : supports_or_disputes
+    candidates ||--o{ candidate_evidence : cites
+    ai_providers ||--o{ ai_runs : handles
+    jobs ||--o{ ai_runs : attempts
+    ai_runs o|--o{ candidates : proposes
     match_assessments ||--o{ track_matches : maps
     libraries ||--o{ copies : stores
     copies ||--o{ files : includes
@@ -45,7 +52,7 @@ erDiagram
 
 发行组未知时允许暂缺。仅据标题不能确认相同歌曲，录音和歌曲外键允许待定。已知官方曲目可先建收录，缺文件时保留空缺。文件曾经存在、后来丢失则保留映射和校验基线。
 
-## 2. 核心库的 53 张表
+## 2. 核心库的 62 张表
 
 ### 2.1 公共身份与发行资料
 
@@ -109,8 +116,14 @@ erDiagram
 
 | 表 | 关键字段 | 设计与约束 |
 | --- | --- | --- |
+| source_profiles | provider, kind, grade, enabled | 实际信息来源的基础等级 S～E 及启用状态，停用保留历史。 |
+| source_field_policies | provider, field, grade, policy_revision | 按字段覆盖来源优先级，变更保留修订依据。 |
+| evidence | uuid, source_id, input_id, file_id, field, scope, locator, method, observed_ms, content_hash, grade, upstream_key, summary, verification | 已定位的字段观察。网页条目、导入文件和正式文件三选一，保留适用范围、当时等级、摘要及核实状态。 |
+| evidence_origins | evidence_id, upstream_id, relation | 下游指向上游，区分引用、转载、派生及疑似同源。禁止自环及长环。 |
+| candidate_evidence | candidate_id, evidence_id, directness, verdict, policy_revision | 同一事实对不同结论的直接性和支持、反对或中立判定分别记录。 |
+| evidence_archives | uuid, library_id, evidence_id, decision_seq, rel_path, mime, bytes, sha256, saved_ms, verified_ms, state | 手动选择的网络原始资料清单，原件外置，库内同证据同哈希去重。 |
 | sources | provider, item_key, url, fetched_ms | 真实平台和稳定条目键唯一，缺平台 ID 时采用规范化网址或指纹。 |
-| candidates | target, domain, source_id, payload, rationale, score, state | 保留结构化候选、必要审核证据、反证及审核状态，歌词仅留摘要与判定依据。分数限定 0～1。多个来源各留记录。 |
+| candidates | target, domain, source_id, run_id, claim_state, payload, rationale, score, state | 保留结构化候选、必要审核证据、反证及审核状态，歌词仅留摘要与判定依据。分数限定 0～1。多个来源各留记录。 |
 | field_state | target, field, source_id, candidate_id, status, locked, changed_ms | 每个字段一份当前采纳依据及锁定状态。真实值仍在相应业务表。 |
 | decisions | seq, uuid, target, action, field, change_json, actor, created_ms, reverses | 追加式决定流水。记录前后值、依赖 UUID、修订号，撤销另写一条。禁止业务代码使用 REPLACE。 |
 | bans | target, domain, provider, item_key, content_hash, reason, decision_seq, revoked_seq | 结果 ID 和 32 字节内容哈希至少一个非空。有效条目键唯一，解除后保留历史，允许再次屏蔽。 |
@@ -144,11 +157,14 @@ BAN 以录音为界，待定时先用收录，确认归属时在事务中迁移�
 | plans | batch_id, copy_id, release_id, target_library, target_dir, snapshot_hash, risk, state, approval_seq, validation_seq, summary_json | 每个预期副本一份方案，提交前可无 copy_id。清单摘要绑定风险、目标、缺曲及预演差异。 |
 | plan_inputs | plan_id, input_id | 多对多，识别同一压缩包拆出多张专辑及共享附件。 |
 | match_assessments | plan_id, release_id, identity_status, snapshot_hash, profile, algorithm, album_score, coverage, runner_up, margin, grouping_ok, tracks_ok, blockers, factors | 一方案一份判断快照。保存分组及逐曲校验结论、阻塞原因、分项和算法版本。 |
-| match_evidence | plan_id, ordinal, candidate_id, layer, field, source_id, input_id, upstream_key, method, verdict, detail | 按层和字段登记正反证。至少关联一个来源或方案内输入。按上游分组去重，保留各条出处。 |
+| match_evidence | plan_id, ordinal, candidate_id, evidence_id, layer | 按层引用已登记的候选与证据对，不复制事实。候选目标为当前方案，引用的输入须属于此方案。 |
 | track_matches | plan_id, ordinal, release_id, input_id, segment, track_id, score, delta_ms, state | 正式写入前的一对一提案。同一输入子轨和同一官方曲目各最多使用一次。允许缺轨、额外文件及歧义。 |
 | rule_hits | plan_id, rule_id, rule_revision, evidence | 保存本次命中时的规则版本及依据。 |
 | operations | plan_id, step, input_id, action, destination, state, result_hash, recovery_json | 方案内步骤唯一。保留源、暂存、输出、备份引用、切分边界和校验结果。 |
-| jobs | batch_id, target, queue, task, state, dedup_key, priority, attempts, lease_until, input_revision, payload, checkpoint, last_error | 去重键包含任务类型、目标、输入摘要、配置与版本。相同任务重试复用行，主动重跑可加代次。 |
+| ai_providers | uuid, mode, adapter, config_ref, model, enabled, capabilities | 模型服务配置。默认停用，只保留逻辑配置引用，地址、凭据和会话密钥由本机管理。 |
+| ai_runs | uuid, job_id, provider_id, mode, route_revision, attempt, stage, model_id, prompt_version, policy_version, input_hash, exposure, session_ref, turn, state, started_ms, finished_ms, search_count, input_tokens, output_tokens, cost_micros, currency, outcome | 一次初审或复审运行。会话引用为不可直接访问服务的本地别名。未知用量或费用留空，费用按币种的百万分之一记录。 |
+| research_history | target, field, provider, query_hash, run_id, checked_ms, next_ms, result, misses | 按对象、字段和真实来源保存查询记录。仅有效无结果增加连续未命中数。 |
+| jobs | batch_id, target, queue, provider_id, route_revision, task, state, dedup_key, priority, attempts, lease_until, input_revision, payload, checkpoint, last_error | 去重键包含任务类型、目标、输入摘要、配置与版本。相同任务重试复用行，运行明细按路由修订、阶段和尝试序号区分。 |
 | job_deps | job_id, requires | 依赖多对多，禁止自身依赖。应用入队前检查长环。 |
 | gpu_owner | slot, owner, generation, phase, lease_until | 只允许槽位 1。调度器按代次抢占及续租，过期后先核实模型已卸载。 |
 | sync_queue | target, destination, revision, status, last_error | 每个目标及目的地保留最新待写版本，旧任务不得覆盖新版本。 |
@@ -163,7 +179,7 @@ BAN 以录音为界，待定时先用收录，确认归属时在事务中迁移�
 1. 每个连接开启外键。核心库使用 WAL，后台工作进程经统一写入服务提交短事务。扫描、网络、模型推理及转码在事务外执行。读到旧修订的任务提交前必须重核。
 2. 同一方案关联的输入必须属于同一批次。预演禁止执行，保守模式全部人工确认，标准模式仅允许绿色自动执行。黄、橙先解决并复核，红色禁止提交。应用核对批准记录的目标、动作、修订及清单哈希，拒绝复用过期批准。验证及恢复批次不启动归档。共享源包的全部关联方案完成且备份验证后才可移出。
 3. 数据库与文件系统不能一次共同提交。先记录步骤，再写临时文件、校验、落盘，最后在核心库同一事务中更新正式映射、基线、操作状态、决定和待同步项。中断时比对已记录哈希再续作。文件失踪或盘符离线不得清空记录，外部改动未确认前保留旧哈希。
-4. Strata 阶段先保存检索结果与音频任务输入，卸载并验证释放显存，再按依赖加载音频模型。租约转移时校验代次，防止旧进程提交。调度记录不能替代主力机实际显存检查。
+4. 本地 Strata 阶段先保存检索结果与音频任务输入，卸载并验证释放显存，再按依赖加载音频模型。租约转移时校验代次，防止旧进程提交。调度记录不能替代主力机实际显存检查。
 5. 每周和每月分别保留最近 8、6 份快照，恢复包随周期快照和指定事件生成。决定流水兼作待导出日志。按各目的地游标增量写 JSONL，按 UUID 幂等重放并检查缺号。全库恢复包保存关系、证据、规则、歌单和决定，单份 `.musica.json` 只导出直接相关子集。临时原件 30 天后仅提醒。音乐文件长期备份使用外部软件，EX_Musica 保存校验基线并报告缺失。
 
 ### 2.7 分层匹配与版本未定的约束
@@ -183,7 +199,7 @@ SQL 限制未定或暂存记录的版名、介质、条码、整套及单碟品�
 **证据与评分**
 
 1. `inputs.rel_path` 和 `archive_parent` 保存原目录及包层级，`original_metadata` 只记必要标签摘要和来源。`candidates.target` 绑定方案，分别记录发行组、版本、曲目及字段候选的稳定标识、适用范围和结果。保留反证及未采纳版本，材料按 UUID 导出。
-2. `match_evidence.layer` 对应 grouping、album、edition、track、field。`upstream_key` 用原始公告、来源条目或同批标签生成依据的稳定键。`detail` 保存核实值、定位、OCR 置信信息及反证摘要。程序按字段核对事件及独立来源，同源转载不得重复加权。
+2. `match_evidence.layer` 对应 grouping、album、edition、track、field。`upstream_key` 用原始公告、来源条目或同批标签生成依据的稳定键。`evidence.summary` 与 `locator` 保存核实值、定位、OCR 置信信息及反证摘要。`candidate_evidence` 表达该事实与候选的关系。程序按字段核对事件及独立来源，同源转载不得重复加权。
 3. `profile` 取 commercial 或 doujin。`factors` 保存各项权重、可用性、相似度、证据索引和候选比较结果。`album_score`、`coverage`、`runner_up` 使用 0～1。次名为另一发行组，缺失时分差为 NULL。L3 不沿用 L2 评分。`track_matches.segment` 单文件默认为 0，整轨用逻辑子轨序号，备选解保存在候选中。`tracks_ok` 表示已有音轨对应可靠，缺曲另行处理。
 4. `blockers` 保存尚未解决的阻塞项。应用核实原件是否完整、是否混入其他专辑、是否存在品番冲突、同规格副本、来源不明、锁定或路径冲突。物理写入前按实际输入、目标、识别状态、匹配方案、风险及算法重算摘要。新评估使用新方案，旧决定不得跨方案使用。
 
@@ -194,6 +210,23 @@ SQL 限制未定或暂存记录的版名、介质、条码、整套及单碟品�
 - 未定版本额外要求 `validation_seq` 引用该库该策略最近一次有效的用户决定 `enable_unresolved_auto`。`field` 保存策略，`change_json` 包含 `validated=true`、`algorithm` 及验收报告引用。应用核实验收记录，SQL 复查标记与算法。新授权、`disable_unresolved_auto` 或撤销使旧授权失效。保守模式仍需逐方案人工接受。单纯切换标准模式、可信度高或规则命中均不能替代授权。
 - 通用规则先建停用草案，显式批准后以 `approve_rule` 决定启用，保存适用范围、条件及版本。调整规则或扩大范围需新批准。撤销时同事务停用，执行前重核当前规则版本及撤销状态。历史个案决定不会自行升级为通用规则。
 
+### 2.8 证据复用、选择性存档与检索历史
+
+`ai_providers` 表示由谁推理，`sources.provider` 表示事实出自哪里。DSH 或 Agent 转交同一官网时共用来源。字段采纳沿 `field_state.candidate_id → candidate_evidence → evidence` 追溯，目标通过 `candidates.target` 定位。计划之外的角色、录音、作品及用途关系可直接持有候选，无需伪造导入批次。新材料产生新证据 UUID，保留旧定位和当时的哈希。原始页面变更后更新核验状态，禁止用新内容改写旧证据。
+
+- `upstream_key` 归入已核实的上游来源组。`evidence_origins` 保存引用路径及不确定关系。按目标、字段、范围、值和上游去重。疑似转载不作为独立来源累加。已选来源、抓取时间、适用性、直接性和反证在字段详情展示。
+- 数据库约束外键、单一来源、关系环路和归档方案引用。`eligible_plans` 自动通道要求至少一条已验证、直接、非 E 级的专辑支持证据，模型候选还须属于当前已完成运行且结论为 supported。业务服务仍须验证原文定位、上下文、独立组数、人工决定及反证，完成必要二审后才能标记已采纳。模型回答本身不得登记为原始来源。
+- 手工存档时由系统获取可保存的原始文件并校验，用户决定 `archive_evidence` 以音乐库为目标。`change_json.evidence` 和 `sha256` 分别为证据 UUID 与选定文件摘要的大写十六进制。写入清单前核对人工决定、范围及未撤销状态。文件路径由 UUID 生成，固定为 `.musica/evidence/<uuid十六进制>.bin`，MIME 另存。实际文件变更单独报告，保留旧基线。禁止网页脚本运行、自动存档或将歌词内容写入该目录。
+- 查询历史保留索引和结果分类。应用按查询范围取最近一条，只有到期且未暂停、未 BAN 的目标入队。失败不增加未命中数，成功清零。用户的暂停、停止和不适用决定记录在 `decisions`，恢复时不得重置。缓存时限及预算详见[总体设计第 5.10 节](../design.md#510-预算重试与模型变更)。
+
+### 2.9 三种推理接入点与任务切换
+
+1. 设置页用 `settings` 保存默认提供方 UUID 和分任务预算。批次覆盖与单任务选择优先，提交时固化到 `jobs.provider_id`。`queue` 为 local、api、agent 时须匹配提供方类型，io 和 audio 不绑定文本模型。旧草案的 strata 队列迁移为 local。DSH 使用本地模型时计入本地并发。主力机实际模型、工具、隔离和费用能力由适配器确认。
+2. 每次调用前检查启用状态、范围、预算及目标修订。运行以任务、路由修订、阶段和尝试序号唯一。`exposure` 取 local、public_metadata 或 approved_subset。后两者分别限于必要的公开字段或本次获准的资料，云端和 Agent 不得直接使用本地完整输入。外发预览和字段过滤由程序执行，SQL 不检查正文是否含敏感信息。`input_hash` 保存实际任务输入摘要，排除明文密钥。
+3. 同一任务仅一个运行可处于 running 或 waiting_user。只有 Agent 可等待回复，检查点只存会话别名、轮次、临时材料引用与任务进度。回复和最终结果由程序核验请求 UUID、当前轮次、输入摘要、对象修订及权限。在同一事务内先结束运行，再写入候选与证据引用。二审使用独立会话，`stage=review`，沿用预算。完整会话、提示词及回答默认不入核心库。
+4. 切换先将活跃运行置为 cancelled 或等待完成，再增大 `route_revision` 并替换队列及提供方，重新检查外发范围。原始运行上下文不可修改。`current_ai_results` 只接受当前路由、当前阶段最新一次已完成的尝试。已取消或过期运行不能产生新候选或重新采纳，历史确认不随切换清空。数据库之外的延迟回调仍须校验输入和会话身份。
+5. 恢复包只导出配置别名、任务摘要和追溯关系。恢复到空库应分阶段重建历史行，运行代次、已停用提供方、已撤销决定及旧审批保留为历史。写入触发器用于在线业务，直接按表顺序重放历史行可能被拒绝。正式恢复器需在隔离库中导入历史、安装触发器并验证完整性，禁止恢复旧外部连接或重发计费请求。
+
 ## 3. 缓存库与常用检索
 
 | 表 | 关键字段 | 用途 |
@@ -203,7 +236,7 @@ SQL 限制未定或暂存记录的版名、介质、条码、整套及单碟品�
 | search_docs | id, uuid, revision, normalized | 原文派生的检索副本，按 UUID 与修订号对账。 |
 | search_fts | normalized | FTS5 trigram 外部内容索引。维护时同步变更索引，批量重建执行 cache.sql 中的 rebuild 指令。 |
 
-缓存删除后可重扫。原始检索响应只放缓存，核心库保存来源、哈希、结构化比对结论和必要反证。建议缓存设置可调整的容量上限，优先淘汰过期响应。日文标题使用规范化后子串检索，短词另走名称索引或小范围扫描。关系条件依赖核心库的正反向索引，FTS 只负责找名称候选。
+缓存删除后可重扫。原始响应默认只放缓存，用户手动选择的原始资料另存于音乐库。核心库保存来源、哈希、结构化比对结论和必要反证。建议缓存设置可调整的容量上限，优先淘汰过期响应。日文标题使用规范化后子串检索，短词另走名称索引或小范围扫描。关系条件依赖核心库的正反向索引，FTS 只负责找名称候选。
 
 ### 3.1 指定作品的全部持有曲目
 
@@ -252,29 +285,30 @@ ORDER BY t.disc_no,t.track_no;
 
 | 阶段 | 300 张 / 5,000 条 | 3,000 张 / 50,000 条 |
 | --- | ---: | ---: |
-| 核心库，发行、录音、文件、标签、署名和部分审核 | 9.80 MiB | 95.19 MiB |
-| 核心库，加外置 LRC 文件记录、映射及审核状态 | 10.81 MiB | 105.68 MiB |
-| 核心库，加输入、匹配、候选证据及发行事件 | 12.30 MiB | 120.94 MiB |
-| 缓存库，检索文本 | 0.95 MiB | 9.18 MiB |
-| 缓存库，加全文索引 | 1.27 MiB | 12.39 MiB |
-| 缓存库，再加指纹 | 8.04 MiB | 80.11 MiB |
-| 缓存库，再加响应 | 10.57 MiB | 105.35 MiB |
+| 核心库，发行、录音、文件、标签、署名和部分审核 | 9.89 MiB | 95.25 MiB |
+| 核心库，加外置 LRC 文件记录、映射及审核状态 | 10.89 MiB | 105.87 MiB |
+| 核心库，加输入、匹配、候选证据及发行事件 | 12.59 MiB | 123.10 MiB |
+| 核心库，加运行与检索历史 | 12.74 MiB | 124.43 MiB |
+| 缓存库，检索文本 | 0.95 MiB | 9.16 MiB |
+| 缓存库，加全文索引 | 1.27 MiB | 12.38 MiB |
+| 缓存库，再加指纹 | 8.02 MiB | 80.06 MiB |
+| 缓存库，再加响应 | 10.55 MiB | 105.31 MiB |
 
 **测量假设**
 
 - 每张约 16.7 条收录，每版一份分轨收藏，每条对应独立歌曲、录音、音频文件，3 项署名、1 份约 340 字节标签快照、2 项字段状态，20% 有作品用途，10% 有一条审核记录。
-- 60% 的收录具有独立 LRC。仅模拟文件清单、哈希、映射、来源类型和审核状态。5 万条收录中的 3 万份 LRC 约增加 10.49 MiB。歌词行数和时间轴精度不增加核心库的行数。
-- 每张专辑一条方案、一份匹配评估、一个发行事件和三份轻量候选及证据。每首增加原始输入、方案引用及逐曲匹配记录。5 万条收录共增加约 15.26 MiB。没有模拟实际网页响应全文、图像或 OCR 原图入库。
+- 60% 的收录具有独立 LRC。仅模拟文件清单、哈希、映射、来源类型和审核状态。5 万条收录中的 3 万份 LRC 约增加 10.62 MiB。歌词行数和时间轴精度不增加核心库的行数。
+- 每张专辑一条方案、一份匹配评估、一个发行事件和三份轻量候选及证据。每首增加原始输入、方案引用及逐曲匹配记录。5 万条收录共增加约 17.23 MiB。每张专辑另模拟一个本地任务、一次模型运行和一次检索，合计增加约 1.33 MiB。没有模拟实际网页响应全文、图像或 OCR 原图入库。
 - 每条收录一份规范化文本及 1 KiB 模拟指纹，每张专辑一份 8 KiB 模拟响应。模拟文本重复度较高，真实来源数量及全文索引增长需另测。
-- 上表已含索引。通过在内存副本中移除显式创建的索引估算其占用，核心库约 1.61 / 15.51 MiB 属于此类索引。该分项不含自动索引。
+- 上表已含索引。通过在内存副本中移除显式创建的索引估算其占用，核心库约 1.70 / 16.16 MiB 属于此类索引。该分项不含自动索引。
 - 未模拟大量候选、历史任务、原件备份清单、海量附件、长期改签或碎片。实际音频、封面、LRC、临时音频、模型、WAL 峰值及备份另算。每额外保留 5 万份 4 KiB 的审核证据，仅载荷就增加约 195 MiB。
 
 | 规模 | 核心库含 LRC 元数据及匹配记录 | 同比例缓存 | 14 份未压缩周期快照 |
 | --- | ---: | ---: | ---: |
-| 1,000 张、约 1.67 万条 | 40 MiB | 35 MiB | 0.55 GiB |
-| 3,000 张、5 万条 | 121 MiB | 105 MiB | 1.65 GiB |
-| 10,000 张、约 16.7 万条 | 403 MiB | 351 MiB | 5.51 GiB |
-| 30,000 张、50 万条 | 1.18 GiB | 1.03 GiB | 16.53 GiB |
+| 1,000 张、约 1.67 万条 | 41 MiB | 35 MiB | 0.57 GiB |
+| 3,000 张、5 万条 | 124 MiB | 105 MiB | 1.70 GiB |
+| 10,000 张、约 16.7 万条 | 415 MiB | 351 MiB | 5.67 GiB |
+| 30,000 张、50 万条 | 1.22 GiB | 1.03 GiB | 17.01 GiB |
 
 除 3,000 张外，上表按相同密度线性推算。按周 8 份、按月 6 份，假设 14 份均独立且等大，缓存不备份。同一快照兼属两个周期时实际占用可下降。取消小时和每日定时备份，继续即时导出人工决定。迁移前、批量操作前、手动快照、恢复包及日志单独计算。原件暂存按实际处理文件的体积估算。
 
@@ -288,6 +322,6 @@ py -3 docs/database/measure.py 5000
 py -3 docs/database/measure.py 50000
 ```
 
-[约束示例](check.py) 用内存库测试 51 个无效写入，另验证正常提交、同规格及相同哈希并存、相邻 CUE 区间、解除后重新 BAN、首次人工接受、验证后商业及同人策略分别放行、撤销后拦截和规则审批。容量测试只创建临时数据库，显式索引测量使用额外内存副本。主力机仍需验证 FTS5、真实日文短词命中、批量写入、并发备份和恢复。
+[约束示例](check.py) 用内存库测试 70 个无效写入，另验证正常提交、同规格及相同哈希并存、相邻 CUE 区间、解除后重新 BAN、首次人工接受、验证后商业及同人策略分别放行、撤销后拦截和规则审批、证据来源与手动存档、三种处理方式切换、交互等待和过期回调拒绝。均为数据库测试，不调用外部服务。容量测试只创建临时数据库，显式索引测量使用额外内存副本。主力机仍需验证 FTS5、真实日文短词命中、批量写入、并发备份和恢复。
 
 建议首批开发先跑通发行、收录、持有映射、文件校验、审核及恢复流水，再接关系检索与 M3U8，最后接入检索、歌词及 GPU 队列。正式迁移前补齐跨表状态迁移测试、并发锁定、旧任务失效、审核授权、断电恢复及侧车文件往返测试。

@@ -85,8 +85,21 @@ reject("UPDATE plans SET risk='red',state='approved'","CHECK")
 reject("UPDATE plans SET state='approved'","batch not authorized")
 q("INSERT INTO objects(id,uuid,kind,created_ms) VALUES(28,randomblob(16),'candidate',1)")
 q("""INSERT INTO candidates(id,target,domain,payload,state) VALUES(28,16,'album','{}','accepted')""")
-q("""INSERT INTO match_evidence(plan_id,ordinal,candidate_id,layer,field,input_id,upstream_key,method,verdict,detail)
-     VALUES(16,0,28,'album','title',1,'disc-1','cue','support','{}')""")
+def local_fact(i, field, key, method):
+    q("""INSERT INTO evidence(id,uuid,input_id,field,scope,locator,method,observed_ms,content_hash,
+        grade,upstream_key,summary,verification)
+        VALUES(?,randomblob(16),1,?,'disc','1',?,1,randomblob(32),'S',?,'sample','verified')""",
+        (i,field,method,key))
+
+
+local_fact(1,'title','disc-1','cue')
+q("INSERT INTO candidate_evidence VALUES(28,1,'indirect','support',1)")
+q("INSERT INTO match_evidence VALUES(16,0,28,1,'album')")
+reject("UPDATE plans SET state='approved'","batch not authorized")
+q("UPDATE candidate_evidence SET directness='direct'")
+q("UPDATE evidence SET verification='pending'")
+reject("UPDATE plans SET state='approved'","batch not authorized")
+q("UPDATE evidence SET verification='verified'")
 q("UPDATE plans SET state='approved'")
 q("""INSERT INTO decisions(uuid,target,action,change_json,actor,created_ms)
      VALUES(randomblob(16),5,'ban','{}','user',1),(randomblob(16),5,'revoke','{}','user',2),
@@ -114,8 +127,9 @@ q("""INSERT INTO artworks(id,copy_id,file_id,sha256,status,scope)
 reject("UPDATE artworks SET status='approved'","unverified artwork")
 q("UPDATE artworks SET scope='shared',status='approved'")
 q("""INSERT INTO candidates(id,target,domain,payload,state) VALUES(27,16,'edition','{}','review')""")
-q("""INSERT INTO match_evidence(plan_id,ordinal,candidate_id,layer,field,input_id,upstream_key,method,verdict,detail)
-     VALUES(16,1,27,'edition','catalog_no',1,'scan-1','ocr','neutral','{}')""")
+local_fact(2,'catalog_no','scan-1','ocr')
+q("INSERT INTO candidate_evidence VALUES(27,2,'direct','neutral',1)")
+q("INSERT INTO match_evidence VALUES(16,1,27,2,'edition')")
 reject("INSERT INTO track_matches VALUES(16,3,2,1,3,8,1,0,'matched')","FOREIGN KEY")
 reject("INSERT INTO track_matches VALUES(16,3,2,1,2,NULL,NULL,NULL,'extra')","UNIQUE")
 approve = "UPDATE plans SET state='approved' WHERE id=16"
@@ -165,6 +179,74 @@ q("""INSERT INTO decisions(uuid,target,action,actor,created_ms,change_json)
 q("UPDATE rules SET enabled=1,approval_seq=8")
 reject("UPDATE rules SET inbox_id=1","rule not approved")
 q("UPDATE rules SET enabled=0")
+
+# The researcher and the source of a fact are separate. Reprints share an origin.
+q("INSERT INTO source_profiles VALUES('official','publisher','A',1)")
+q("INSERT INTO source_field_policies VALUES('official','title','S',1)")
+reject("INSERT INTO source_field_policies VALUES('official','label','X',1)","CHECK")
+q("INSERT INTO sources VALUES(1,'official','item-1','https://example.org/item',1)")
+q("""INSERT INTO evidence(id,uuid,source_id,field,scope,locator,method,observed_ms,content_hash,
+     grade,upstream_key,summary,verification) VALUES(3,randomblob(16),1,'title','album','h1','web',
+     10,randomblob(32),'A','disc-1','x','verified')""")
+q("INSERT INTO evidence_origins VALUES(3,1,'reprint'),(2,3,'suspected')")
+reject("INSERT INTO evidence_origins VALUES(1,2,'derived')","circular evidence")
+reject("INSERT INTO candidate_evidence VALUES(28,999,'direct','support',1)","FOREIGN KEY")
+assert q("SELECT count(DISTINCT upstream_key) FROM evidence WHERE field='title'").fetchone()==(1,)
+archive = """INSERT INTO evidence_archives(uuid,library_id,evidence_id,decision_seq,mime,bytes,
+             sha256,saved_ms,state) VALUES(randomblob(16),1,3,?,'text/html',100,zeroblob(32),10,'present')"""
+reject(archive.replace("?", "1"),"manual archive")
+q("""INSERT INTO decisions(uuid,target,action,actor,created_ms,change_json)
+     SELECT randomblob(16),1,'archive_evidence','user',9,
+     json_object('evidence',hex(uuid),'sha256',hex(zeroblob(32))) FROM evidence WHERE id=3""")
+reject(archive.replace("?","9").replace("zeroblob(32)","randomblob(32)"),"manual archive")
+q(archive,(9,))
+assert q("SELECT rel_path FROM evidence_archives").fetchone()[0].startswith(".musica/evidence/")
+reject("UPDATE evidence_archives SET bytes=1","immutable")
+q("UPDATE evidence_archives SET state='missing'")
+
+# Exercise local -> API -> interactive agent, with cancellation and stale callbacks.
+for i, mode in enumerate(("local","api","agent"),1):
+    q("""INSERT INTO ai_providers(id,uuid,mode,adapter,config_ref,enabled)
+         VALUES(?,randomblob(16),?,'mock',?,?)""",(i,mode,mode,int(i!=2)))
+for i, kind in ((29,"job"),(30,"candidate"),(31,"candidate")):
+    q("INSERT INTO objects(id,uuid,kind,created_ms) VALUES(?,randomblob(16),?,1)",(i,kind))
+job = """INSERT INTO jobs(id,target,queue,provider_id,task,state,dedup_key,payload)
+         VALUES(29,16,'local',1,'compare_candidates','queued','demo','{}')"""
+reject(job.replace("'local',1","'api',1"),"FOREIGN KEY")
+q(job)
+run = """INSERT INTO ai_runs(id,uuid,job_id,provider_id,mode,route_revision,attempt,stage,
+         model_id,prompt_version,policy_version,input_hash,exposure,state,started_ms)
+         VALUES({id},randomblob(16),29,{p},'{mode}',{rev},1,'primary','model','v1','v1',
+         zeroblob(32),'{exposure}','running',10)"""
+q(run.format(id=1,p=1,mode="local",rev=1,exposure="local"))
+switch = "UPDATE jobs SET queue='api',provider_id=2,route_revision=2 WHERE id=29"
+reject(switch,"cancel active run")
+reject("UPDATE ai_runs SET state='waiting_user' WHERE id=1","CHECK")
+q("UPDATE ai_runs SET state='cancelled' WHERE id=1")
+reject("UPDATE ai_runs SET state='completed' WHERE id=1","closed AI run")
+reject(switch.replace("route_revision=2","route_revision=1"),"increase route revision")
+q(switch)
+api = run.format(id=2,p=2,mode="api",rev=2,exposure="public_metadata")
+reject(api,"unavailable AI route")
+q("UPDATE ai_providers SET enabled=1 WHERE id=2")
+reject(api.replace("public_metadata","local"),"CHECK")
+q(api)
+q("UPDATE ai_runs SET state='completed' WHERE id=2")
+claim = """INSERT INTO candidates(id,target,domain,run_id,claim_state,payload,state)
+           VALUES(30,16,'album',2,'supported','{}','review')"""
+q(claim)
+q("UPDATE jobs SET queue='agent',provider_id=3,route_revision=3 WHERE id=29")
+reject("UPDATE candidates SET state='accepted' WHERE id=30","stale AI result")
+reject(claim.replace("30,16","31,16"),"stale AI result")
+q(run.format(id=3,p=3,mode="agent",rev=3,exposure="public_metadata"))
+q("UPDATE ai_runs SET state='waiting_user',turn=1,session_ref='opaque' WHERE id=3")
+reject(switch,"cancel active run")
+q("UPDATE ai_runs SET state='running',turn=2 WHERE id=3")
+q("UPDATE ai_runs SET state='completed',finished_ms=11 WHERE id=3")
+q(claim.replace("30,16","31,16").replace("'album',2","'album',3"))
+assert q("SELECT id FROM current_ai_results").fetchall()==[(3,)]
+reject("""INSERT INTO research_history(target,field,provider,query_hash,checked_ms,result)
+          VALUES(16,'title','official',randomblob(32),11,'no_result')""","CHECK")
 assert not q("PRAGMA foreign_key_check").fetchall()
 assert q("PRAGMA integrity_check").fetchone() == ("ok",)
 print("PASS:",len(cases),"expected rejections, valid inserts and updates, integrity and foreign keys")

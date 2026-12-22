@@ -106,11 +106,28 @@ def measure(db, n, cache):
     for j in range(3):
         add("candidate",17+j,f"""INSERT INTO candidates(id,target,domain,payload,state)
             SELECT @,16*#+i,'album',json_object('title','星の音楽集 '||i,'rank',{j+1}),'new'""",a)
-        q("""INSERT INTO match_evidence
-            SELECT 16*?+i,?,?+i,'album','title',NULL,
-            (SELECT min(input_id) FROM plan_inputs WHERE plan_id=16*?+i),
-            'file:'||i,'tag','support','{}' FROM seq WHERE i<=?""",(n,j,(17+j)*n,n,a))
+        q("""INSERT INTO evidence(id,uuid,input_id,field,scope,locator,method,observed_ms,content_hash,
+            grade,upstream_key,summary,verification)
+            SELECT ?+i,randomblob(16),(SELECT min(input_id) FROM plan_inputs WHERE plan_id=16*?+i),
+            'title','album','ALBUM','tag',1800000000000,randomblob(32),'D','file:'||i,
+            '星の音楽集 '||i,'pending' FROM seq WHERE i<=?""",(j*a,n,a))
+        q("""INSERT INTO candidate_evidence SELECT ?+i,?+i,'direct','support',1
+            FROM seq WHERE i<=?""",((17+j)*n,j*a,a))
+        q("""INSERT INTO match_evidence SELECT 16*?+i,?,?+i,?+i,'album'
+            FROM seq WHERE i<=?""",(n,j,(17+j)*n,j*a,a))
     report(db, "+ recognition and inputs")
+    q("INSERT INTO source_profiles VALUES('demo','official','A',1)")
+    q("""INSERT INTO ai_providers(id,uuid,mode,adapter,config_ref,model,enabled)
+        VALUES(1,randomblob(16),'local','strata','demo','demo',1)""")
+    add("job",20,"""INSERT INTO jobs(id,batch_id,target,queue,provider_id,task,state,dedup_key,payload)
+        SELECT @,15*#+1,16*#+i,'local',1,'compare_candidates','done','demo-'||i,'{}'""",a)
+    q("""INSERT INTO ai_runs(id,uuid,job_id,provider_id,mode,route_revision,attempt,stage,model_id,
+        prompt_version,policy_version,input_hash,exposure,state,started_ms,finished_ms)
+        SELECT i,randomblob(16),20*?+i,1,'local',1,1,'primary','demo','v1','v1',randomblob(32),
+        'local','completed',1800000000000,1800000001000 FROM seq WHERE i<=?""",(n,a))
+    q("""INSERT INTO research_history(target,field,provider,query_hash,run_id,checked_ms,result)
+        SELECT 16*?+i,'title','demo',randomblob(32),i,1800000000000,'found' FROM seq WHERE i<=?""",(n,a))
+    report(db, "+ AI and research history")
     if q("PRAGMA foreign_key_check").fetchone() or q("PRAGMA integrity_check").fetchone()!=("ok",):
         raise RuntimeError("integrity check failed")
     # Measure named secondary indexes only. Never change the original test database.

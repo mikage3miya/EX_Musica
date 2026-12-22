@@ -1,4 +1,4 @@
--- EX_Musica physical design draft 3. Run once on an EMPTY musica.db.
+-- EX_Musica physical design draft 4. Run once on an EMPTY musica.db.
 -- Enable foreign keys on every connection. All timestamps are UTC epoch ms.
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -163,8 +163,20 @@ CREATE UNIQUE INDEX usage_key ON work_usages(work_id,usage,ifnull(number,0),reco
 CREATE INDEX usage_recording ON work_usages(recording_id);
 
 -- Evidence, versioned human decisions, locks and reusable rejection records.
+-- Source reliability is independent of the AI provider that located a source.
+CREATE TABLE source_profiles (
+ provider TEXT PRIMARY KEY, kind TEXT NOT NULL,
+ grade TEXT NOT NULL CHECK(grade IN ('S','A','B','C','D','E')),
+ enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1))
+) STRICT, WITHOUT ROWID;
+CREATE TABLE source_field_policies (
+ provider TEXT NOT NULL REFERENCES source_profiles, field TEXT NOT NULL,
+ grade TEXT NOT NULL CHECK(grade IN ('S','A','B','C','D','E')),
+ policy_revision INTEGER NOT NULL CHECK(policy_revision>0),
+ PRIMARY KEY(provider,field)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE sources (
- id INTEGER PRIMARY KEY, provider TEXT NOT NULL, item_key TEXT NOT NULL, url TEXT, fetched_ms INTEGER NOT NULL,
+ id INTEGER PRIMARY KEY, provider TEXT NOT NULL REFERENCES source_profiles, item_key TEXT NOT NULL, url TEXT, fetched_ms INTEGER NOT NULL,
  UNIQUE(provider,item_key)
 ) STRICT;
 -- Separate dates for the same product. Dates retain the precision of the source.
@@ -174,11 +186,23 @@ CREATE TABLE release_events (
  event_date TEXT, name TEXT, region TEXT, source_id INTEGER REFERENCES sources,
  CHECK(event_date IS NOT NULL OR name IS NOT NULL), PRIMARY KEY(release_id,ordinal)
 ) STRICT, WITHOUT ROWID;
+-- Endpoints and credentials live in machine configuration, not in backups.
+CREATE TABLE ai_providers (
+ id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16),
+ mode TEXT NOT NULL CHECK(mode IN ('local','api','agent')),
+ adapter TEXT NOT NULL, config_ref TEXT NOT NULL UNIQUE, model TEXT,
+ enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+ capabilities TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(capabilities) AND json_type(capabilities)='object'),
+ UNIQUE(id,mode)
+) STRICT;
 CREATE TABLE candidates (
  id INTEGER PRIMARY KEY REFERENCES objects, target INTEGER NOT NULL REFERENCES objects,
+ run_id INTEGER REFERENCES ai_runs, claim_state TEXT CHECK(claim_state IN
+ ('supported','inferred','ambiguous','conflicting','unknown','not_applicable')),
  domain TEXT NOT NULL, source_id INTEGER REFERENCES sources, payload TEXT NOT NULL CHECK(json_valid(payload)),
  rationale TEXT, score REAL CHECK(score BETWEEN 0 AND 1),
- state TEXT NOT NULL CHECK(state IN ('new','review','accepted','rejected','stale'))
+ state TEXT NOT NULL CHECK(state IN ('new','review','accepted','rejected','stale')),
+ CHECK(run_id IS NULL OR claim_state IS NOT NULL)
 ) STRICT;
 CREATE INDEX candidate_lookup ON candidates(target,domain,state);
 CREATE TABLE field_state (
@@ -309,19 +333,76 @@ CREATE TABLE match_assessments (
  factors TEXT NOT NULL CHECK(json_valid(factors) AND json_type(factors)='object'),
  CHECK(coverage>0 OR album_score IS NULL), UNIQUE(plan_id,release_id)
 ) STRICT;
+-- Evidence is a located observation, reusable across tasks and independent of a plan.
+CREATE TABLE evidence (
+ id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16),
+ source_id INTEGER REFERENCES sources, input_id INTEGER REFERENCES inputs, file_id INTEGER REFERENCES files,
+ field TEXT NOT NULL, scope TEXT NOT NULL, locator TEXT NOT NULL CHECK(length(locator)>0),
+ method TEXT NOT NULL, observed_ms INTEGER NOT NULL, content_hash BLOB NOT NULL CHECK(length(content_hash)=32),
+ grade TEXT NOT NULL CHECK(grade IN ('S','A','B','C','D','E')),
+ upstream_key TEXT NOT NULL CHECK(length(upstream_key)>0),
+ summary TEXT NOT NULL,
+ verification TEXT NOT NULL DEFAULT 'pending' CHECK(verification IN ('pending','verified','rejected','stale')),
+ CHECK((source_id IS NOT NULL)+(input_id IS NOT NULL)+(file_id IS NOT NULL)=1)
+) STRICT;
+CREATE INDEX evidence_groups ON evidence(field,upstream_key);
+CREATE INDEX source_evidence ON evidence(source_id,content_hash);
+CREATE TABLE evidence_origins (
+ evidence_id INTEGER NOT NULL REFERENCES evidence, upstream_id INTEGER NOT NULL REFERENCES evidence,
+ relation TEXT NOT NULL CHECK(relation IN ('cites','reprint','derived','suspected')),
+ PRIMARY KEY(evidence_id,upstream_id), CHECK(evidence_id<>upstream_id)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER provenance_cycle BEFORE INSERT ON evidence_origins
+WHEN EXISTS(WITH RECURSIVE roots(id) AS (
+ SELECT NEW.upstream_id UNION SELECT o.upstream_id FROM roots JOIN evidence_origins o ON o.evidence_id=roots.id)
+ SELECT 1 FROM roots WHERE id=NEW.evidence_id)
+BEGIN SELECT RAISE(ABORT,'circular evidence'); END;
+CREATE TRIGGER fixed_provenance BEFORE UPDATE OF evidence_id,upstream_id ON evidence_origins
+BEGIN SELECT RAISE(ABORT,'replace provenance edge'); END;
+CREATE TABLE candidate_evidence (
+ candidate_id INTEGER NOT NULL REFERENCES candidates, evidence_id INTEGER NOT NULL REFERENCES evidence,
+ directness TEXT NOT NULL CHECK(directness IN ('direct','indirect','speculative')),
+ verdict TEXT NOT NULL CHECK(verdict IN ('support','contradict','neutral')),
+ policy_revision INTEGER NOT NULL CHECK(policy_revision>0),
+ PRIMARY KEY(candidate_id,evidence_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX evidence_claims ON candidate_evidence(evidence_id);
 CREATE TABLE match_evidence (
  plan_id INTEGER NOT NULL REFERENCES match_assessments, ordinal INTEGER NOT NULL CHECK(ordinal>=0),
- candidate_id INTEGER NOT NULL REFERENCES candidates, layer TEXT NOT NULL
+ candidate_id INTEGER NOT NULL, evidence_id INTEGER NOT NULL, layer TEXT NOT NULL
  CHECK(layer IN ('grouping','album','edition','track','field')),
- field TEXT NOT NULL, source_id INTEGER REFERENCES sources, input_id INTEGER,
- upstream_key TEXT NOT NULL CHECK(length(upstream_key)>0),
- method TEXT NOT NULL, verdict TEXT NOT NULL CHECK(verdict IN ('support','contradict','neutral')),
- detail TEXT NOT NULL CHECK(json_valid(detail)),
- PRIMARY KEY(plan_id,ordinal), FOREIGN KEY(plan_id,input_id) REFERENCES plan_inputs,
- CHECK(input_id IS NOT NULL OR source_id IS NOT NULL)
+ PRIMARY KEY(plan_id,ordinal), UNIQUE(plan_id,candidate_id,evidence_id,layer),
+ FOREIGN KEY(candidate_id,evidence_id) REFERENCES candidate_evidence
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX evidence_groups ON match_evidence(plan_id,layer,field,upstream_key);
 CREATE INDEX evidence_candidate ON match_evidence(candidate_id);
+CREATE TRIGGER match_source BEFORE INSERT ON match_evidence
+WHEN NOT EXISTS(SELECT 1 FROM candidates c JOIN evidence e ON e.id=NEW.evidence_id
+ WHERE c.id=NEW.candidate_id AND c.target=NEW.plan_id AND
+ (e.input_id IS NULL OR EXISTS(SELECT 1 FROM plan_inputs x WHERE x.plan_id=NEW.plan_id AND x.input_id=e.input_id)))
+BEGIN SELECT RAISE(ABORT,'evidence outside plan'); END;
+CREATE TRIGGER fixed_match_source BEFORE UPDATE ON match_evidence
+BEGIN SELECT RAISE(ABORT,'replace evidence link'); END;
+
+-- The selected document itself stays in the library, outside SQLite.
+CREATE TABLE evidence_archives (
+ uuid BLOB PRIMARY KEY CHECK(length(uuid)=16), library_id INTEGER NOT NULL REFERENCES libraries,
+ evidence_id INTEGER NOT NULL REFERENCES evidence, decision_seq INTEGER NOT NULL REFERENCES decisions,
+ rel_path TEXT GENERATED ALWAYS AS ('.musica/evidence/'||lower(hex(uuid))||'.bin') VIRTUAL,
+ mime TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>=0), sha256 BLOB NOT NULL CHECK(length(sha256)=32),
+ saved_ms INTEGER NOT NULL, verified_ms INTEGER,
+ state TEXT NOT NULL CHECK(state IN ('present','missing','changed','removed')),
+ UNIQUE(library_id,evidence_id,sha256)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER archive_consent BEFORE INSERT ON evidence_archives
+WHEN NOT EXISTS(SELECT 1 FROM evidence e JOIN decisions d ON d.seq=NEW.decision_seq
+ WHERE e.id=NEW.evidence_id AND e.source_id IS NOT NULL AND d.target=NEW.library_id
+ AND d.actor='user' AND d.action='archive_evidence'
+ AND json_extract(d.change_json,'$.evidence')=hex(e.uuid)
+ AND json_extract(d.change_json,'$.sha256')=hex(NEW.sha256)
+ AND NOT EXISTS(SELECT 1 FROM decisions u WHERE u.reverses=d.seq))
+BEGIN SELECT RAISE(ABORT,'manual archive decision required'); END;
+CREATE TRIGGER fixed_archive BEFORE UPDATE OF uuid,library_id,evidence_id,decision_seq,mime,bytes,sha256,saved_ms ON evidence_archives
+BEGIN SELECT RAISE(ABORT,'archive identity is immutable'); END;
 -- The proposed one-to-one assignment, including unmatched segments and missing tracks.
 CREATE TABLE track_matches (
  plan_id INTEGER NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), release_id INTEGER NOT NULL,
@@ -343,12 +424,76 @@ CREATE TABLE operations (
 ) STRICT;
 CREATE TABLE jobs (
  id INTEGER PRIMARY KEY REFERENCES objects, batch_id INTEGER REFERENCES batches, target INTEGER REFERENCES objects,
- queue TEXT NOT NULL CHECK(queue IN ('io','strata','audio')), task TEXT NOT NULL, state TEXT NOT NULL,
+ queue TEXT NOT NULL CHECK(queue IN ('io','local','api','agent','audio')),
+ provider_id INTEGER, route_revision INTEGER NOT NULL DEFAULT 1 CHECK(route_revision>0), task TEXT NOT NULL, state TEXT NOT NULL,
  dedup_key TEXT NOT NULL UNIQUE, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
  lease_until INTEGER, input_revision INTEGER, payload TEXT NOT NULL CHECK(json_valid(payload)),
- checkpoint TEXT CHECK(json_valid(checkpoint)), last_error TEXT
+ checkpoint TEXT CHECK(json_valid(checkpoint)), last_error TEXT,
+ CHECK((provider_id IS NOT NULL)=(queue IN ('local','api','agent'))),
+ FOREIGN KEY(provider_id,queue) REFERENCES ai_providers(id,mode)
 ) STRICT;
 CREATE INDEX next_job ON jobs(queue,state,priority DESC,id);
+CREATE TABLE ai_runs (
+ id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16),
+ job_id INTEGER NOT NULL REFERENCES jobs, provider_id INTEGER NOT NULL, mode TEXT NOT NULL,
+ route_revision INTEGER NOT NULL CHECK(route_revision>0), attempt INTEGER NOT NULL CHECK(attempt>0),
+ stage TEXT NOT NULL CHECK(stage IN ('primary','review')), model_id TEXT NOT NULL,
+ prompt_version TEXT NOT NULL, policy_version TEXT NOT NULL, input_hash BLOB NOT NULL CHECK(length(input_hash)=32),
+ exposure TEXT NOT NULL CHECK(exposure IN ('local','public_metadata','approved_subset')),
+ session_ref TEXT, turn INTEGER NOT NULL DEFAULT 0 CHECK(turn>=0),
+ state TEXT NOT NULL CHECK(state IN ('running','waiting_user','completed','failed','cancelled','stale')),
+ started_ms INTEGER NOT NULL, finished_ms INTEGER,
+ search_count INTEGER NOT NULL DEFAULT 0 CHECK(search_count>=0),
+ input_tokens INTEGER CHECK(input_tokens>=0), output_tokens INTEGER CHECK(output_tokens>=0),
+ cost_micros INTEGER CHECK(cost_micros>=0), currency TEXT, outcome TEXT,
+ FOREIGN KEY(provider_id,mode) REFERENCES ai_providers(id,mode),
+ UNIQUE(job_id,route_revision,stage,attempt),
+ CHECK(mode='local' OR exposure<>'local'),
+ CHECK(mode='agent' OR (state<>'waiting_user' AND session_ref IS NULL AND turn=0)),
+ CHECK(cost_micros IS NULL OR currency IS NOT NULL)
+) STRICT;
+CREATE UNIQUE INDEX active_inference ON ai_runs(job_id) WHERE state IN ('running','waiting_user');
+CREATE TRIGGER valid_route BEFORE INSERT ON ai_runs
+WHEN NOT EXISTS(SELECT 1 FROM jobs j JOIN ai_providers p ON p.id=j.provider_id
+ WHERE j.id=NEW.job_id AND j.provider_id=NEW.provider_id AND j.queue=NEW.mode AND p.enabled=1
+ AND j.route_revision=NEW.route_revision)
+BEGIN SELECT RAISE(ABORT,'unavailable AI route'); END;
+CREATE TRIGGER switch_route BEFORE UPDATE OF queue,provider_id,route_revision ON jobs
+WHEN (NEW.queue<>OLD.queue OR NEW.provider_id IS NOT OLD.provider_id OR NEW.route_revision<>OLD.route_revision)
+ AND (NEW.route_revision<=OLD.route_revision OR EXISTS(
+ SELECT 1 FROM ai_runs WHERE job_id=OLD.id AND state IN ('running','waiting_user')))
+BEGIN SELECT RAISE(ABORT,'cancel active run and increase route revision'); END;
+CREATE TRIGGER fixed_run BEFORE UPDATE OF uuid,job_id,provider_id,mode,route_revision,attempt,stage,model_id,
+ prompt_version,policy_version,input_hash,exposure ON ai_runs
+BEGIN SELECT RAISE(ABORT,'immutable run context'); END;
+CREATE TRIGGER closed_run BEFORE UPDATE OF state ON ai_runs
+WHEN OLD.state IN ('completed','failed','cancelled','stale') AND NEW.state<>OLD.state
+BEGIN SELECT RAISE(ABORT,'closed AI run'); END;
+CREATE VIEW current_ai_results AS
+ SELECT r.id FROM ai_runs r JOIN jobs j ON j.id=r.job_id
+ WHERE r.state='completed' AND j.provider_id=r.provider_id AND j.route_revision=r.route_revision
+ AND NOT EXISTS(SELECT 1 FROM ai_runs newer WHERE newer.job_id=r.job_id
+   AND newer.route_revision=r.route_revision AND newer.stage=r.stage AND newer.attempt>r.attempt);
+CREATE TRIGGER candidate_run_insert BEFORE INSERT ON candidates
+WHEN NEW.run_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM current_ai_results WHERE id=NEW.run_id)
+BEGIN SELECT RAISE(ABORT,'stale AI result'); END;
+CREATE TRIGGER candidate_run_fixed BEFORE UPDATE OF run_id,claim_state ON candidates
+WHEN NEW.run_id IS NOT OLD.run_id OR NEW.claim_state IS NOT OLD.claim_state
+BEGIN SELECT RAISE(ABORT,'immutable candidate origin'); END;
+CREATE TRIGGER candidate_run_accept BEFORE UPDATE OF state ON candidates
+WHEN NEW.state='accepted' AND NEW.run_id IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM current_ai_results WHERE id=NEW.run_id)
+BEGIN SELECT RAISE(ABORT,'stale AI result'); END;
+CREATE TABLE research_history (
+ id INTEGER PRIMARY KEY, target INTEGER NOT NULL REFERENCES objects, field TEXT NOT NULL,
+ provider TEXT NOT NULL REFERENCES source_profiles, query_hash BLOB NOT NULL CHECK(length(query_hash)=32),
+ run_id INTEGER REFERENCES ai_runs, checked_ms INTEGER NOT NULL, next_ms INTEGER,
+ result TEXT NOT NULL CHECK(result IN ('found','no_result','temporary_error','limited','budget','cancelled','blocked')),
+ misses INTEGER NOT NULL DEFAULT 0 CHECK(misses>=0),
+ CHECK(result<>'no_result' OR misses>0), CHECK(result<>'found' OR misses=0)
+) STRICT;
+CREATE INDEX research_lookup ON research_history(target,field,provider,checked_ms DESC);
+CREATE INDEX research_due ON research_history(next_ms) WHERE next_ms IS NOT NULL;
 CREATE TABLE job_deps (
  job_id INTEGER NOT NULL REFERENCES jobs, requires INTEGER NOT NULL REFERENCES jobs,
  PRIMARY KEY(job_id,requires), CHECK(job_id<>requires)
@@ -513,8 +658,12 @@ WHERE b.mode IN ('conservative','standard') AND r.identity_status<>'provisional'
    OR (p.approval_seq IS NULL AND b.mode='standard' AND p.risk='green'
       AND a.album_score>=0.95 AND a.coverage>=0.65 AND a.margin>=0.10
       AND EXISTS(SELECT 1 FROM match_evidence e JOIN candidates k ON k.id=e.candidate_id
-         WHERE e.plan_id=p.id AND e.layer='album' AND e.verdict='support'
-           AND k.target=p.id AND k.state='accepted')
+         JOIN candidate_evidence ce ON ce.candidate_id=k.id AND ce.evidence_id=e.evidence_id
+         JOIN evidence ev ON ev.id=ce.evidence_id
+         WHERE e.plan_id=p.id AND e.layer='album' AND ce.verdict='support'
+           AND ev.verification='verified' AND ce.directness='direct' AND ev.grade<>'E'
+           AND k.target=p.id AND k.state='accepted' AND (k.run_id IS NULL OR
+             (k.claim_state='supported' AND k.run_id IN (SELECT id FROM current_ai_results))))
       AND EXISTS(SELECT 1 FROM track_matches m WHERE m.plan_id=p.id AND m.state='matched')
       AND NOT EXISTS(SELECT 1 FROM track_matches m WHERE m.plan_id=p.id AND m.state='missing')
       AND NOT EXISTS(SELECT 1 FROM tracks t WHERE t.release_id=r.id
@@ -591,5 +740,5 @@ BEGIN SELECT RAISE(ABORT,'invalid hierarchy endpoints'); END;
 CREATE TRIGGER cue_type_UPDATE BEFORE UPDATE ON copy_tracks
 WHEN NEW.cue_file_id IS NOT NULL AND (SELECT kind FROM files WHERE id=NEW.cue_file_id) IS NOT 'cue'
 BEGIN SELECT RAISE(ABORT,'not cue'); END;
-PRAGMA user_version=2;
+PRAGMA user_version=3;
 COMMIT;
