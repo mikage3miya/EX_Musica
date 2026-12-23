@@ -128,6 +128,15 @@ def measure(db, n, cache):
     q("""INSERT INTO research_history(target,field,provider,query_hash,run_id,checked_ms,result)
         SELECT 16*?+i,'title','demo',randomblob(32),i,1800000000000,'found' FROM seq WHERE i<=?""",(n,a))
     report(db, "+ AI and research history")
+    q("""INSERT INTO track_provenance(copy_id,track_id,revision,file_id,input_id,source,event,source_hash,recorded_ms)
+        SELECT 3*?+album,7*?+i,1,8*?+i,i,'Inbox','import',sha256,1800000000000
+        FROM seq JOIN inputs ON inputs.id=seq.i""",(n,n,n))
+    q("""INSERT INTO external_changes(uuid,copy_id,file_id,base_revision,db_revision,detected_ms,
+        kind,observed_hash,audio_check,diff_json,state)
+        SELECT randomblob(16),3*?+album,8*?+i,1,1,1800000010000,'tags',randomblob(32),'same',
+        json_object('field','TITLE','observed','空を見上げて '||i),'pending'
+        FROM seq WHERE i<=?""",(n,n,n//20))
+    report(db, "+ track history and changes")
     if q("PRAGMA foreign_key_check").fetchone() or q("PRAGMA integrity_check").fetchone()!=("ok",):
         raise RuntimeError("integrity check failed")
     # Measure named secondary indexes only. Never change the original test database.

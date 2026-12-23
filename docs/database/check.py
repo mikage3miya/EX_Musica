@@ -247,6 +247,80 @@ q(claim.replace("30,16","31,16").replace("'album',2","'album',3"))
 assert q("SELECT id FROM current_ai_results").fetchall()==[(3,)]
 reject("""INSERT INTO research_history(target,field,provider,query_hash,checked_ms,result)
           VALUES(16,'title','official',randomblob(32),11,'no_result')""","CHECK")
+# Maintenance of an existing collection. No file I/O.
+for i,kind in [(32,'maintenance'),(33,'maintenance'),(34,'maintenance'),(35,'backup'),
+               (36,'maintenance'),(37,'maintenance'),(38,'maintenance'),(39,'maintenance')]:
+    q("INSERT INTO objects(id,uuid,kind,created_ms) VALUES(?,randomblob(16),?,1)",(i,kind))
+
+
+def decide(target,action):
+    return q("""INSERT INTO decisions(uuid,target,action,actor,created_ms,change_json)
+        VALUES(randomblob(16),?,?,'user',20,json_object('snapshot',hex(zeroblob(32))))""",
+        (target,action)).lastrowid
+
+
+pref = decide(4,'prefer_copy')
+q("INSERT INTO copy_preferences VALUES(1,2,4,NULL,?)",(pref,))
+q("INSERT INTO copy_preferences VALUES(2,2,4,6,?)",(pref,))
+reject(f"INSERT INTO copy_preferences VALUES(3,2,19,NULL,{pref})","UNIQUE")
+reject(f"INSERT INTO copy_preferences VALUES(3,2,19,7,{pref})","FOREIGN KEY")
+reject("INSERT INTO copy_relations(old_copy,new_copy,relation,status,evidence_json) VALUES(4,4,'upgrade','candidate','{}')","CHECK")
+reject("INSERT INTO copy_relations(old_copy,new_copy,relation,status,evidence_json) VALUES(4,19,'replacement','confirmed','{}')","CHECK")
+q("INSERT INTO tag_snapshots VALUES(9,1,'{}',1)")
+q("INSERT INTO file_overrides VALUES(9,'TITLE',json_array('custom'),?,20)",(decide(9,'override'),))
+reject("INSERT INTO file_overrides VALUES(9,'title','[]',1,20)","UNIQUE")
+reject("INSERT INTO file_overrides VALUES(9,'GENRE','{}',1,20)","CHECK")
+change = """INSERT INTO external_changes(uuid,copy_id,file_id,base_revision,db_revision,detected_ms,
+          kind,observed_hash,audio_check,diff_json,state)
+          VALUES(randomblob(16),4,9,1,1,20,'tags',randomblob(32),'same','{}','accepted')"""
+reject(change.replace("'same'","'different'"),"CHECK")
+reject(change.replace("'same'","'unknown'"),"CHECK")
+reject(change.replace("4,9,1","4,9,2"),"FOREIGN KEY")
+q(change)
+reject("UPDATE track_lrc SET origin='external',timing_state='external',locked=0","CHECK")
+q("UPDATE track_lrc SET origin='external',timing_state='external',text_state='external',locked=1")
+
+draft = """INSERT INTO maintenance_plans(id,batch_id,copy_id,release_id,track_id,input_id,action,
+ snapshot_hash,scope_json,blocked,match_result,overlap,state)
+ VALUES(?,15,?,2,6,1,?,zeroblob(32),json_object('verified_match',1),0,?,?,'draft')"""
+for mid,copy,action,spec,overlap in [(32,19,'fill','same_spec',0),(33,19,'fill','mixed',0),
+        (34,4,'retire',None,0),(36,19,'fill','same_spec',1),(37,4,'fill','same_spec',0),
+        (38,4,'rearchive',None,0),(39,19,'fill','same_spec',0)]:
+    q(draft,(mid,copy,action,spec,overlap))
+approve_m = "UPDATE maintenance_plans SET state='approved' WHERE id="
+reject(approve_m+"32","maintenance not authorized")  # unresolved edition
+q("UPDATE releases SET identity_status='confirmed' WHERE id=2")
+q("UPDATE batches SET mode='conservative'")
+reject(approve_m+"32","maintenance not authorized")
+q("UPDATE batches SET mode='standard'")
+for mid in (33,34,36,38):
+    reject(approve_m+str(mid),"maintenance not authorized")
+q("UPDATE files SET state='missing' WHERE id=9")
+reject(approve_m+"37","slot already collected")
+q("UPDATE files SET state='present' WHERE id=9")
+reject("UPDATE maintenance_plans SET state='executing' WHERE id=32","invalid maintenance")
+q(approve_m+"32")
+reject(approve_m+"39","UNIQUE")
+q("UPDATE maintenance_plans SET state='executing' WHERE id=32")
+commit_m = "UPDATE maintenance_plans SET state='committed' WHERE id="
+reject(commit_m+"32","missing fill provenance")
+q(seg+"(19,6,2,20,0,100)")
+q("""INSERT INTO track_provenance(copy_id,track_id,revision,file_id,input_id,maintenance_id,source,event,recorded_ms)
+     VALUES(19,6,1,20,1,32,'test','fill',30)""")
+q(commit_m+"32")
+reject("UPDATE maintenance_plans SET state='approved',approval_seq=1 WHERE id=34","maintenance not authorized")
+q("UPDATE maintenance_plans SET state='approved',approval_seq=? WHERE id=34",(decide(34,'approve_maintenance'),))
+q("UPDATE maintenance_plans SET state='executing' WHERE id=34")
+reject(commit_m+"34","verified original backup")
+q("""INSERT INTO backups(id,kind,batch_id,destination,state,created_ms,verified_ms,remind_ms)
+     VALUES(35,'original',15,'test','verified',30,40,1000)""")
+reject("UPDATE maintenance_plans SET backup_id=35,state='committed' WHERE id=34","verified original backup")
+q("UPDATE backups SET remind_ms=verified_ms+2592000000 WHERE id=35")
+q("UPDATE maintenance_plans SET backup_id=35,state='committed' WHERE id=34")
+op = """INSERT INTO operations(plan_id,maintenance_id,step,action,state,recovery_json)
+        VALUES(NULL,34,1,'backup','done','{}')"""
+reject(op.replace("NULL,34","16,34"),"CHECK")
+q(op)
 assert not q("PRAGMA foreign_key_check").fetchall()
 assert q("PRAGMA integrity_check").fetchone() == ("ok",)
 print("PASS:",len(cases),"expected rejections, valid inserts and updates, integrity and foreign keys")

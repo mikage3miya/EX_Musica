@@ -1,4 +1,4 @@
--- EX_Musica physical design draft 4. Run once on an EMPTY musica.db.
+-- EX_Musica physical design draft 5. Run once on an EMPTY musica.db.
 -- Enable foreign keys on every connection. All timestamps are UTC epoch ms.
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -8,7 +8,7 @@ CREATE TABLE objects (
  id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16),
  kind TEXT NOT NULL CHECK(kind IN ('library','release_group','release','copy','song',
  'recording','track','file','entity','work','franchise','link','credit','usage',
- 'art','playlist','batch','plan','job','rule','candidate','backup','ban')),
+ 'art','playlist','batch','plan','maintenance','job','rule','candidate','backup','ban')),
  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0), created_ms INTEGER NOT NULL, retired_ms INTEGER
 ) STRICT;
 CREATE TRIGGER fixed_identity BEFORE UPDATE OF uuid,kind,id ON objects
@@ -234,13 +234,14 @@ CREATE INDEX ban_content ON bans(target,domain,provider,content_hash) WHERE revo
 CREATE TABLE track_lrc (
  copy_id INTEGER NOT NULL, track_id INTEGER NOT NULL, lrc_file_id INTEGER NOT NULL UNIQUE,
  source_id INTEGER REFERENCES sources,
- origin TEXT NOT NULL CHECK(origin IN ('local','web','manual','asr','ocr')),
- text_state TEXT NOT NULL CHECK(text_state IN ('auto','human')),
- timing_state TEXT NOT NULL CHECK(timing_state IN ('auto','human')),
+ origin TEXT NOT NULL CHECK(origin IN ('local','web','manual','asr','ocr','external')),
+ text_state TEXT NOT NULL CHECK(text_state IN ('auto','human','external')),
+ timing_state TEXT NOT NULL CHECK(timing_state IN ('auto','human','external')),
  locked INTEGER NOT NULL DEFAULT 0 CHECK(locked IN (0,1)),
  PRIMARY KEY(copy_id,track_id), FOREIGN KEY(copy_id,track_id) REFERENCES copy_tracks,
  FOREIGN KEY(lrc_file_id,copy_id) REFERENCES files(id,copy_id),
- CHECK(origin NOT IN ('asr','ocr') OR text_state='human')
+ CHECK(origin NOT IN ('asr','ocr') OR text_state='human'),
+ CHECK((text_state<>'external' AND timing_state<>'external') OR (origin='external' AND locked=1))
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX lrc_by_track ON track_lrc(track_id);
 CREATE TABLE artworks (
@@ -418,9 +419,11 @@ CREATE TABLE track_matches (
     OR (state='missing' AND input_id IS NULL AND track_id IS NOT NULL))
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE operations (
- id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL REFERENCES plans, step INTEGER NOT NULL, input_id INTEGER REFERENCES inputs,
+ id INTEGER PRIMARY KEY, plan_id INTEGER REFERENCES plans, maintenance_id INTEGER REFERENCES maintenance_plans,
+ step INTEGER NOT NULL, input_id INTEGER REFERENCES inputs,
  action TEXT NOT NULL, destination TEXT, state TEXT NOT NULL, result_hash BLOB CHECK(length(result_hash)=32),
- recovery_json TEXT NOT NULL CHECK(json_valid(recovery_json)), UNIQUE(plan_id,step)
+ recovery_json TEXT NOT NULL CHECK(json_valid(recovery_json)), UNIQUE(plan_id,step), UNIQUE(maintenance_id,step),
+ CHECK((plan_id IS NULL)<>(maintenance_id IS NULL))
 ) STRICT;
 CREATE TABLE jobs (
  id INTEGER PRIMARY KEY REFERENCES objects, batch_id INTEGER REFERENCES batches, target INTEGER REFERENCES objects,
@@ -740,5 +743,119 @@ BEGIN SELECT RAISE(ABORT,'invalid hierarchy endpoints'); END;
 CREATE TRIGGER cue_type_UPDATE BEFORE UPDATE ON copy_tracks
 WHEN NEW.cue_file_id IS NOT NULL AND (SELECT kind FROM files WHERE id=NEW.cue_file_id) IS NOT 'cue'
 BEGIN SELECT RAISE(ABORT,'not cue'); END;
-PRAGMA user_version=3;
+-- Library maintenance. Preferences never change the physical collection.
+CREATE TABLE copy_preferences (
+ id INTEGER PRIMARY KEY, release_id INTEGER NOT NULL, copy_id INTEGER NOT NULL, track_id INTEGER,
+ decision_seq INTEGER NOT NULL REFERENCES decisions,
+ FOREIGN KEY(copy_id,release_id) REFERENCES copies(id,release_id),
+ FOREIGN KEY(copy_id,track_id) REFERENCES copy_tracks,
+ UNIQUE(release_id,track_id)
+) STRICT;
+CREATE UNIQUE INDEX album_preference ON copy_preferences(release_id) WHERE track_id IS NULL;
+CREATE TABLE copy_relations (
+ old_copy INTEGER NOT NULL REFERENCES copies, new_copy INTEGER NOT NULL REFERENCES copies,
+ relation TEXT NOT NULL CHECK(relation IN ('alternative','upgrade','replacement')),
+ mastering TEXT NOT NULL DEFAULT 'unknown' CHECK(mastering IN ('unknown','same','different','suspected_same')),
+ status TEXT NOT NULL CHECK(status IN ('candidate','confirmed','rejected')),
+ evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)), decision_seq INTEGER REFERENCES decisions,
+ PRIMARY KEY(old_copy,new_copy), CHECK(old_copy<>new_copy),
+ CHECK(relation<>'replacement' OR status<>'confirmed' OR decision_seq IS NOT NULL)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE file_overrides (
+ file_id INTEGER NOT NULL REFERENCES audio(file_id), field TEXT NOT NULL COLLATE NOCASE,
+ values_json TEXT NOT NULL CHECK(json_valid(values_json) AND json_type(values_json)='array'),
+ decision_seq INTEGER NOT NULL REFERENCES decisions, changed_ms INTEGER NOT NULL,
+ PRIMARY KEY(file_id,field), CHECK(length(trim(field))>0)
+) STRICT, WITHOUT ROWID;
+-- Snapshot revisions reference the last agreed values, not unreviewed observations.
+CREATE TABLE external_changes (
+ id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16),
+ copy_id INTEGER NOT NULL REFERENCES copies, file_id INTEGER, base_revision INTEGER,
+ db_revision INTEGER NOT NULL CHECK(db_revision>0), detected_ms INTEGER NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('tags','move','missing','content','lrc','cover','sidecar','unknown')),
+ observed_hash BLOB CHECK(length(observed_hash)=32),
+ audio_check TEXT NOT NULL DEFAULT 'unknown' CHECK(audio_check IN ('same','different','unknown','n/a')),
+ diff_json TEXT NOT NULL CHECK(json_valid(diff_json)),
+ state TEXT NOT NULL CHECK(state IN ('pending','conflict','accepted','restored','deferred','superseded')),
+ decision_seq INTEGER REFERENCES decisions,
+ FOREIGN KEY(file_id,copy_id) REFERENCES files(id,copy_id),
+ FOREIGN KEY(file_id,base_revision) REFERENCES tag_snapshots(file_id,revision),
+ CHECK(base_revision IS NULL OR file_id IS NOT NULL),
+ CHECK(kind<>'tags' OR file_id IS NOT NULL),
+ CHECK(kind<>'tags' OR state<>'accepted' OR
+       (audio_check='same' AND observed_hash IS NOT NULL AND (base_revision IS NOT NULL OR decision_seq IS NOT NULL))),
+ CHECK(state<>'accepted' OR kind NOT IN ('content','missing','unknown','sidecar') OR decision_seq IS NOT NULL)
+) STRICT;
+CREATE INDEX pending_external ON external_changes(copy_id,file_id) WHERE state IN ('pending','conflict','deferred');
+
+-- A fill is one never-collected slot. Several slots can share a batch.
+CREATE TABLE maintenance_plans (
+ id INTEGER PRIMARY KEY REFERENCES objects, batch_id INTEGER NOT NULL REFERENCES batches,
+ copy_id INTEGER NOT NULL, release_id INTEGER NOT NULL, track_id INTEGER, input_id INTEGER REFERENCES inputs,
+ action TEXT NOT NULL CHECK(action IN ('fill','replace','retire','rearchive','retag','cover','lyrics','restore')),
+ snapshot_hash BLOB NOT NULL CHECK(length(snapshot_hash)=32),
+ scope_json TEXT NOT NULL CHECK(json_valid(scope_json) AND json_type(scope_json)='object'),
+ blocked INTEGER NOT NULL DEFAULT 1 CHECK(blocked IN (0,1)),
+ match_result TEXT CHECK(match_result IN ('same_spec','mixed','uncertain')),
+ overlap INTEGER NOT NULL DEFAULT 1 CHECK(overlap IN (0,1)),
+ approval_seq INTEGER REFERENCES decisions, backup_id INTEGER UNIQUE REFERENCES backups,
+ state TEXT NOT NULL CHECK(state IN ('draft','approved','executing','committed','cancelled','failed','stale')),
+ FOREIGN KEY(copy_id,release_id) REFERENCES copies(id,release_id),
+ FOREIGN KEY(track_id,release_id) REFERENCES tracks(id,release_id),
+ CHECK(action<>'fill' OR (track_id IS NOT NULL AND input_id IS NOT NULL AND match_result IS NOT NULL))
+) STRICT;
+CREATE INDEX maintenance_queue ON maintenance_plans(batch_id,state);
+CREATE UNIQUE INDEX fill_slot ON maintenance_plans(copy_id,track_id)
+ WHERE action='fill' AND state IN ('approved','executing');
+CREATE TABLE track_provenance (
+ copy_id INTEGER NOT NULL, track_id INTEGER NOT NULL, revision INTEGER NOT NULL CHECK(revision>0),
+ file_id INTEGER NOT NULL, input_id INTEGER REFERENCES inputs, maintenance_id INTEGER REFERENCES maintenance_plans,
+ source TEXT NOT NULL, event TEXT NOT NULL CHECK(event IN ('import','fill','replace','restore')),
+ source_hash BLOB CHECK(length(source_hash)=32), recorded_ms INTEGER NOT NULL,
+ PRIMARY KEY(copy_id,track_id,revision), FOREIGN KEY(copy_id,track_id) REFERENCES copy_tracks,
+ FOREIGN KEY(file_id,copy_id) REFERENCES files(id,copy_id),
+ CHECK(event='import' OR maintenance_id IS NOT NULL)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER new_maintenance BEFORE INSERT ON maintenance_plans
+WHEN NEW.state<>'draft' OR (SELECT kind FROM objects WHERE id=NEW.id) IS NOT 'maintenance'
+BEGIN SELECT RAISE(ABORT,'maintenance draft required'); END;
+CREATE TRIGGER fixed_maintenance BEFORE UPDATE OF id,batch_id,copy_id,release_id,track_id,input_id,
+ action,snapshot_hash,scope_json,match_result,overlap ON maintenance_plans
+BEGIN SELECT RAISE(ABORT,'create a new maintenance draft'); END;
+CREATE TRIGGER maintenance_steps BEFORE UPDATE OF state ON maintenance_plans
+WHEN NOT ((OLD.state='draft' AND NEW.state='approved') OR
+ (OLD.state='approved' AND NEW.state='executing') OR (OLD.state='executing' AND NEW.state='committed')
+ OR (OLD.state IN ('draft','approved','executing') AND NEW.state IN ('cancelled','failed','stale')))
+BEGIN SELECT RAISE(ABORT,'invalid maintenance transition'); END;
+CREATE TRIGGER maintenance_gate BEFORE UPDATE ON maintenance_plans
+WHEN NEW.state IN ('approved','executing','committed') BEGIN
+ SELECT CASE WHEN NEW.blocked=1 OR NOT EXISTS(
+  SELECT 1 FROM batches b JOIN releases r ON r.id=NEW.release_id
+  WHERE b.id=NEW.batch_id AND b.mode IN ('conservative','standard')
+  AND (NEW.input_id IS NULL OR EXISTS(SELECT 1 FROM inputs i WHERE i.id=NEW.input_id AND i.batch_id=b.id))
+  AND ((NEW.approval_seq IS NULL AND b.mode='standard' AND NEW.action='fill'
+        AND NEW.match_result='same_spec' AND NEW.overlap=0 AND r.identity_status='confirmed'
+        AND json_extract(NEW.scope_json,'$.verified_match')=1
+        AND NOT EXISTS(SELECT 1 FROM external_changes x WHERE x.copy_id=NEW.copy_id
+            AND x.state IN ('pending','conflict','deferred') AND x.kind IN ('missing','content','move','unknown')))
+   OR EXISTS(SELECT 1 FROM decisions d WHERE d.seq=NEW.approval_seq AND d.target=NEW.id
+        AND d.actor='user' AND d.action='approve_maintenance'
+        AND json_extract(d.change_json,'$.snapshot')=hex(NEW.snapshot_hash)
+        AND NOT EXISTS(SELECT 1 FROM decisions u WHERE u.reverses=d.seq))))
+ THEN RAISE(ABORT,'maintenance not authorized') END;
+ SELECT CASE WHEN NEW.action='fill' AND NEW.state<>'committed' AND EXISTS(
+  SELECT 1 FROM copy_tracks WHERE copy_id=NEW.copy_id AND track_id=NEW.track_id)
+ THEN RAISE(ABORT,'slot already collected') END;
+ SELECT CASE WHEN NEW.action='fill' AND NEW.state='committed' AND NOT EXISTS(
+  SELECT 1 FROM track_provenance p JOIN copy_tracks ct USING(copy_id,track_id,file_id)
+  WHERE p.maintenance_id=NEW.id AND p.copy_id=NEW.copy_id AND p.track_id=NEW.track_id
+   AND p.input_id=NEW.input_id AND p.event='fill')
+ THEN RAISE(ABORT,'missing fill provenance') END;
+ SELECT CASE WHEN NEW.action IN ('replace','retire') AND NEW.state='committed' AND NOT EXISTS(
+  SELECT 1 FROM backups b WHERE b.id=NEW.backup_id AND b.batch_id=NEW.batch_id AND b.kind='original'
+  AND b.verified_ms IS NOT NULL AND b.state='verified' AND b.cleared_seq IS NULL
+  AND b.remind_ms>=b.verified_ms+2592000000)
+ THEN RAISE(ABORT,'verified original backup required') END;
+END;
+PRAGMA user_version=4;
 COMMIT;
