@@ -321,6 +321,83 @@ op = """INSERT INTO operations(plan_id,maintenance_id,step,action,state,recovery
         VALUES(NULL,34,1,'backup','done','{}')"""
 reject(op.replace("NULL,34","16,34"),"CHECK")
 q(op)
+
+# A quality assessment must match the exact audio and CUE range.
+assessment = """INSERT INTO quality_assessments VALUES(4,6,9,zeroblob(32),'PCM1',0,50,
+                'unknown','suspected',NULL,'{"method":"demo"}',40,NULL)"""
+reject(assessment.replace("0,50","0,100"),"invalid quality input")
+reject(assessment.replace("PCM1","PCM2"),"invalid quality input")
+q(assessment)
+assert q("SELECT track_id FROM current_quality").fetchall()==[(6,)]
+q("UPDATE copy_tracks SET end_sample=49 WHERE copy_id=4 AND track_id=6")
+assert not q("SELECT 1 FROM current_quality").fetchall()
+q("UPDATE copy_tracks SET end_sample=50 WHERE copy_id=4 AND track_id=6")
+q("UPDATE audio SET pcm_hash=randomblob(32) WHERE file_id=9")
+assert not q("SELECT 1 FROM current_quality").fetchall()
+q("UPDATE audio SET pcm_hash=zeroblob(32) WHERE file_id=9")
+
+# Same alias can name several entities. History may branch within one session.
+for i,kind in enumerate(("quality_profile","playlist","playlist","saved_query"),40):
+    q("INSERT INTO objects(id,uuid,kind,created_ms) VALUES(?,randomblob(16),?,1)",(i,kind))
+q("INSERT INTO search_aliases VALUES(10,'AB','ab',1),(11,'AB','ab',1)")
+reject("INSERT INTO search_aliases VALUES(10,'AB','ab',2)","UNIQUE")
+q("INSERT INTO query_history VALUES(zeroblob(16),1,NULL,'quick','AB',1,'{}',1,2)")
+q("INSERT INTO query_history VALUES(zeroblob(16),2,1,'builder',NULL,1,'{}',2,1)")
+reject("INSERT INTO query_history VALUES(randomblob(16),2,1,'natural',NULL,1,'{}',2,1)","FOREIGN KEY")
+reject("INSERT INTO saved_queries VALUES(43,'q','music',NULL,0,'{}')","CHECK")
+reject("INSERT INTO saved_queries VALUES(43,'q','music',NULL,1,'[]')","CHECK")
+q("INSERT INTO saved_queries VALUES(43,'q','music',NULL,1,'{}')")
+reject("INSERT INTO quality_profiles VALUES(43,'q','balanced',1,'{}')","wrong object kind")
+q("INSERT INTO quality_profiles VALUES(40,'q','balanced',1,'{}')")
+q("INSERT INTO playlists(id,name,kind) VALUES(41,'s','static')")
+reject("INSERT INTO playlists(id,name,kind) VALUES(42,'s','smart')","CHECK")
+reject("UPDATE playlists SET query_json='{}' WHERE id=41","CHECK")
+q("""INSERT INTO playlists(id,name,kind,query_version,query_json,profile_id,scenario,dedup,selection_scope)
+     VALUES(42,'s','smart',1,'{}',40,'theme','recording','library')""")
+reject("UPDATE playlists SET kind='static' WHERE id=42","freeze into a new playlist")
+q("INSERT INTO playlist_dependencies(playlist_id,topic) VALUES(42,'catalog')")
+reject("INSERT INTO playlist_dependencies(playlist_id,topic) VALUES(41,'catalog')","FOREIGN KEY")
+item = "INSERT INTO playlist_items(playlist_id,list_kind,position,copy_id,track_id,file_id,matched_track_id) VALUES"
+fixed = item+"(41,'fixed',0,4,6,9,NULL)"
+original = item+"(42,'last_result',0,4,6,9,8)"
+upgrade = item+"(42,'last_result',0,19,6,20,8)"
+other = item+"(42,'last_result',1,4,7,9,NULL)"
+reject(fixed.replace("'fixed'","'last_result'"),"FOREIGN KEY")
+reject(original.replace("9,8","20,8"),"invalid playlist file")
+reject(original.replace("9,8","9,7"),"different recording")
+q(fixed)
+q(original)
+reject("UPDATE playlist_items SET copy_id=19,file_id=20 WHERE playlist_id=41","replace item explicitly")
+refresh = "DELETE FROM playlist_items WHERE playlist_id=42 AND list_kind='last_result'"
+q(refresh)
+q(upgrade)
+assert q("SELECT playlist_id,file_id FROM playlist_items ORDER BY playlist_id").fetchall()==[(41,9),(42,20)]
+q(refresh)
+override = "INSERT INTO playlist_overrides(playlist_id,action,scope,file_id,track_id,decision_seq) VALUES"
+pin = override+f"(42,'pin','file',9,6,{decide(42,'pin')})"
+reject(pin.replace("(42,","(41,"),"FOREIGN KEY")
+reject(pin.replace("9,6","20,7"),"invalid override file")
+q(pin)
+reject(upgrade,"pinned playlist item")
+q(original)
+reject("UPDATE playlist_overrides SET file_id=20","replace override")
+q(refresh)
+q("DELETE FROM playlist_overrides WHERE playlist_id=42")
+q(override+f"(42,'exclude','file',9,6,{decide(42,'exclude')})")
+reject(original,"excluded playlist item")
+q(other)  # adjacent CUE track remains available
+q(upgrade)
+q(refresh)
+q("""INSERT INTO playlist_overrides(playlist_id,action,scope,recording_id,decision_seq)
+     VALUES(42,'exclude','recording',5,?)""",(decide(42,'exclude'),))
+reject(upgrade,"excluded playlist item")
+export = """INSERT INTO playlist_exports(playlist_id,library_id,destination,path,result_revision,auto_update,state)
+            VALUES(42,1,'managed','x.m3u8',1,1,'pending')"""
+reject(export.replace("managed","user"),"CHECK")
+q(export)
+reject(export,"UNIQUE")
+reject("UPDATE playlist_exports SET state='ready'","CHECK")
+q("UPDATE playlist_exports SET state='ready',sha256=zeroblob(32),exported_ms=42")
 assert not q("PRAGMA foreign_key_check").fetchall()
 assert q("PRAGMA integrity_check").fetchone() == ("ok",)
 print("PASS:",len(cases),"expected rejections, valid inserts and updates, integrity and foreign keys")

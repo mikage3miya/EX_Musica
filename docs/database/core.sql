@@ -1,4 +1,4 @@
--- EX_Musica physical design draft 5. Run once on an EMPTY musica.db.
+-- EX_Musica physical design draft 6. Run once on an EMPTY musica.db.
 -- Enable foreign keys on every connection. All timestamps are UTC epoch ms.
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -8,7 +8,7 @@ CREATE TABLE objects (
  id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16),
  kind TEXT NOT NULL CHECK(kind IN ('library','release_group','release','copy','song',
  'recording','track','file','entity','work','franchise','link','credit','usage',
- 'art','playlist','batch','plan','maintenance','job','rule','candidate','backup','ban')),
+ 'art','playlist','saved_query','quality_profile','batch','plan','maintenance','job','rule','candidate','backup','ban')),
  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0), created_ms INTEGER NOT NULL, retired_ms INTEGER
 ) STRICT;
 CREATE TRIGGER fixed_identity BEFORE UPDATE OF uuid,kind,id ON objects
@@ -252,16 +252,168 @@ CREATE TABLE artworks (
  FOREIGN KEY(file_id,copy_id) REFERENCES files(id,copy_id), CHECK(status<>'approved' OR file_id IS NOT NULL)
 ) STRICT;
 CREATE UNIQUE INDEX approved_art ON artworks(copy_id) WHERE status='approved';
+-- User aliases are search inputs, never canonical names or audio tags.
+CREATE TABLE search_aliases (
+ target INTEGER NOT NULL REFERENCES objects, alias TEXT NOT NULL CHECK(length(trim(alias))>0),
+ normalized TEXT NOT NULL CHECK(length(normalized)>0), created_ms INTEGER NOT NULL,
+ PRIMARY KEY(target,alias)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX alias_lookup ON search_aliases(normalized,target);
+CREATE TABLE query_history (
+ session_uuid BLOB NOT NULL CHECK(length(session_uuid)=16), turn INTEGER NOT NULL CHECK(turn>0),
+ parent_turn INTEGER CHECK(parent_turn>0 AND parent_turn<turn),
+ entry TEXT NOT NULL CHECK(entry IN ('quick','builder','natural')), prompt TEXT,
+ query_version INTEGER NOT NULL CHECK(query_version>0),
+ query_json TEXT NOT NULL CHECK(json_valid(query_json) AND json_type(query_json)='object'),
+ created_ms INTEGER NOT NULL, result_count INTEGER CHECK(result_count>=0),
+ PRIMARY KEY(session_uuid,turn), FOREIGN KEY(session_uuid,parent_turn) REFERENCES query_history
+) STRICT, WITHOUT ROWID;
+CREATE TABLE saved_queries (
+ id INTEGER PRIMARY KEY REFERENCES objects, name TEXT NOT NULL,
+ purpose TEXT NOT NULL CHECK(purpose IN ('music','maintenance')), prompt TEXT,
+ query_version INTEGER NOT NULL CHECK(query_version>0),
+ query_json TEXT NOT NULL CHECK(json_valid(query_json) AND json_type(query_json)='object')
+) STRICT;
+CREATE TABLE quality_profiles (
+ id INTEGER PRIMARY KEY REFERENCES objects, name TEXT NOT NULL,
+ preset TEXT NOT NULL CHECK(preset IN ('balanced','spec','original','album','lyrics','custom')),
+ policy_version INTEGER NOT NULL CHECK(policy_version>0),
+ policy_json TEXT NOT NULL CHECK(json_valid(policy_json) AND json_type(policy_json)='object')
+) STRICT;
+-- Optional per-track evidence. Only the current sample range under the same PCM profile is usable.
+CREATE TABLE quality_assessments (
+ copy_id INTEGER NOT NULL, track_id INTEGER NOT NULL, file_id INTEGER NOT NULL,
+ pcm_hash BLOB NOT NULL CHECK(length(pcm_hash)=32), hash_profile TEXT NOT NULL,
+ start_sample INTEGER NOT NULL CHECK(start_sample>=0), end_sample INTEGER NOT NULL CHECK(end_sample>start_sample),
+ source_quality TEXT NOT NULL CHECK(source_quality IN ('unknown','reliable_lossless','lossy','suspected_lossy')),
+ upsampling TEXT NOT NULL CHECK(upsampling IN ('unknown','suspected','confirmed','ruled_out')),
+ effective_bits INTEGER CHECK(effective_bits>0), basis_json TEXT NOT NULL
+ CHECK(json_valid(basis_json) AND json_type(basis_json)='object' AND json(basis_json)<>'{}'),
+ assessed_ms INTEGER NOT NULL, decision_seq INTEGER REFERENCES decisions,
+ PRIMARY KEY(copy_id,track_id), FOREIGN KEY(copy_id,track_id) REFERENCES copy_tracks,
+ FOREIGN KEY(file_id,copy_id) REFERENCES files(id,copy_id)
+) STRICT, WITHOUT ROWID;
+CREATE VIEW current_quality AS
+ SELECT q.* FROM quality_assessments q JOIN copy_tracks ct USING(copy_id,track_id,file_id,start_sample,end_sample)
+ JOIN audio a ON a.file_id=q.file_id AND a.pcm_hash=q.pcm_hash AND a.hash_profile=q.hash_profile
+ WHERE q.effective_bits IS NULL OR q.effective_bits<=a.bits;
+CREATE TRIGGER quality_input AFTER INSERT ON quality_assessments
+WHEN NOT EXISTS(SELECT 1 FROM current_quality WHERE copy_id=NEW.copy_id AND track_id=NEW.track_id)
+BEGIN SELECT RAISE(ABORT,'invalid quality input'); END;
+CREATE TRIGGER fixed_quality BEFORE UPDATE ON quality_assessments
+BEGIN SELECT RAISE(ABORT,'replace assessment with evidence'); END;
 CREATE TABLE playlists (
  id INTEGER PRIMARY KEY REFERENCES objects, name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('static','smart')),
- prompt TEXT, query_version INTEGER, query_json TEXT CHECK(json_valid(query_json)),
- CHECK(kind='static' OR (query_version IS NOT NULL AND query_json IS NOT NULL))
+ prompt TEXT, query_version INTEGER CHECK(query_version>0),
+ query_json TEXT CHECK(json_valid(query_json) AND json_type(query_json)='object'),
+ profile_id INTEGER REFERENCES quality_profiles,
+ scenario TEXT CHECK(scenario IN ('general','theme','character','album')),
+ dedup TEXT CHECK(dedup IN ('none','recording','song','custom')),
+ selection_scope TEXT CHECK(selection_scope IN ('strict','library')),
+ dirty INTEGER NOT NULL DEFAULT 0 CHECK(dirty IN (0,1)),
+ result_revision INTEGER NOT NULL DEFAULT 0 CHECK(result_revision>=0), refreshed_ms INTEGER,
+ CHECK((kind='static' AND query_version IS NULL AND query_json IS NULL AND profile_id IS NULL
+        AND scenario IS NULL AND dedup IS NULL AND selection_scope IS NULL AND dirty=0)
+    OR (kind='smart' AND query_version IS NOT NULL AND query_json IS NOT NULL AND profile_id IS NOT NULL
+        AND scenario IS NOT NULL AND dedup IS NOT NULL AND selection_scope IS NOT NULL)),
+ UNIQUE(id,kind)
 ) STRICT;
 CREATE TABLE playlist_items (
- playlist_id INTEGER NOT NULL REFERENCES playlists, list_kind TEXT NOT NULL CHECK(list_kind IN ('fixed','include','exclude','last_result')),
+ playlist_id INTEGER NOT NULL, list_kind TEXT NOT NULL CHECK(list_kind IN ('fixed','last_result')),
+ owner_kind TEXT GENERATED ALWAYS AS (CASE list_kind WHEN 'fixed' THEN 'static' ELSE 'smart' END) VIRTUAL,
  position INTEGER NOT NULL CHECK(position>=0), copy_id INTEGER NOT NULL, track_id INTEGER NOT NULL,
- PRIMARY KEY(playlist_id,list_kind,position), FOREIGN KEY(copy_id,track_id) REFERENCES copy_tracks
+ file_id INTEGER NOT NULL, matched_track_id INTEGER REFERENCES tracks,
+ PRIMARY KEY(playlist_id,position), FOREIGN KEY(playlist_id,owner_kind) REFERENCES playlists(id,kind),
+ FOREIGN KEY(copy_id,track_id) REFERENCES copy_tracks,
+ FOREIGN KEY(file_id,copy_id) REFERENCES files(id,copy_id)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE playlist_overrides (
+ id INTEGER PRIMARY KEY, playlist_id INTEGER NOT NULL,
+ owner_kind TEXT NOT NULL DEFAULT 'smart' CHECK(owner_kind='smart'),
+ action TEXT NOT NULL CHECK(action IN ('include','exclude','pin','position')),
+ scope TEXT NOT NULL CHECK(scope IN ('file','track','recording','song')),
+ file_id INTEGER REFERENCES audio(file_id), track_id INTEGER REFERENCES tracks,
+ recording_id INTEGER REFERENCES recordings, song_id INTEGER REFERENCES songs,
+ position INTEGER CHECK(position>=0), decision_seq INTEGER NOT NULL REFERENCES decisions,
+ FOREIGN KEY(playlist_id,owner_kind) REFERENCES playlists(id,kind),
+ CHECK((action='position')=(position IS NOT NULL)),
+ CHECK(action<>'pin' OR scope='file'),
+ CHECK((scope='file' AND file_id IS NOT NULL AND track_id IS NOT NULL AND recording_id IS NULL AND song_id IS NULL)
+    OR (scope='track' AND file_id IS NULL AND track_id IS NOT NULL AND recording_id IS NULL AND song_id IS NULL)
+    OR (scope='recording' AND file_id IS NULL AND track_id IS NULL AND recording_id IS NOT NULL AND song_id IS NULL)
+    OR (scope='song' AND file_id IS NULL AND track_id IS NULL AND recording_id IS NULL AND song_id IS NOT NULL)),
+ UNIQUE(playlist_id,position)
+) STRICT;
+CREATE UNIQUE INDEX playlist_override_key ON playlist_overrides(
+ playlist_id,scope,ifnull(file_id,0),ifnull(track_id,0),ifnull(recording_id,0),ifnull(song_id,0),
+ CASE WHEN action IN ('include','exclude') THEN 'membership' ELSE action END);
+CREATE TABLE playlist_dependencies (
+ playlist_id INTEGER NOT NULL, owner_kind TEXT NOT NULL DEFAULT 'smart' CHECK(owner_kind='smart'),
+ topic TEXT NOT NULL CHECK(length(topic)>0), target INTEGER REFERENCES objects,
+ FOREIGN KEY(playlist_id,owner_kind) REFERENCES playlists(id,kind)
+) STRICT;
+CREATE UNIQUE INDEX dependency_lookup ON playlist_dependencies(topic,ifnull(target,0),playlist_id);
+CREATE INDEX dependencies_by_list ON playlist_dependencies(playlist_id);
+CREATE TABLE playlist_exports (
+ id INTEGER PRIMARY KEY, playlist_id INTEGER REFERENCES playlists, library_id INTEGER REFERENCES libraries,
+ destination TEXT NOT NULL CHECK(destination IN ('managed','temporary','user')),
+ path TEXT NOT NULL, result_revision INTEGER NOT NULL CHECK(result_revision>=0),
+ auto_update INTEGER NOT NULL DEFAULT 0 CHECK(auto_update IN (0,1)),
+ state TEXT NOT NULL CHECK(state IN ('pending','ready','failed','stale')),
+ sha256 BLOB CHECK(length(sha256)=32), exported_ms INTEGER, last_error TEXT,
+ CHECK(destination<>'managed' OR (playlist_id IS NOT NULL AND library_id IS NOT NULL)),
+ CHECK(destination='managed' OR auto_update=0),
+ CHECK(state<>'ready' OR (sha256 IS NOT NULL AND exported_ms IS NOT NULL))
+) STRICT;
+CREATE UNIQUE INDEX managed_m3u8_path ON playlist_exports(library_id,path) WHERE destination='managed';
+CREATE TRIGGER type_saved_queries BEFORE INSERT ON saved_queries
+WHEN (SELECT kind FROM objects WHERE id=NEW.id) IS NOT 'saved_query'
+BEGIN SELECT RAISE(ABORT,'wrong object kind: saved_query'); END;
+CREATE TRIGGER type_quality_profiles BEFORE INSERT ON quality_profiles
+WHEN (SELECT kind FROM objects WHERE id=NEW.id) IS NOT 'quality_profile'
+BEGIN SELECT RAISE(ABORT,'wrong object kind: quality_profile'); END;
+CREATE TRIGGER key_saved_queries BEFORE UPDATE OF id ON saved_queries
+BEGIN SELECT RAISE(ABORT,'immutable id'); END;
+CREATE TRIGGER key_quality_profiles BEFORE UPDATE OF id ON quality_profiles
+BEGIN SELECT RAISE(ABORT,'immutable id'); END;
+CREATE TRIGGER fixed_playlist_kind BEFORE UPDATE OF kind ON playlists WHEN OLD.kind<>NEW.kind
+BEGIN SELECT RAISE(ABORT,'freeze into a new playlist'); END;
+CREATE TRIGGER override_file BEFORE INSERT ON playlist_overrides
+WHEN NEW.scope='file' AND NOT EXISTS(SELECT 1 FROM copy_tracks WHERE track_id=NEW.track_id AND file_id=NEW.file_id)
+BEGIN SELECT RAISE(ABORT,'invalid override file'); END;
+CREATE TRIGGER fixed_override BEFORE UPDATE ON playlist_overrides
+BEGIN SELECT RAISE(ABORT,'replace override with decision'); END;
+CREATE TRIGGER item_file BEFORE INSERT ON playlist_items
+WHEN NOT EXISTS(SELECT 1 FROM copy_tracks WHERE copy_id=NEW.copy_id AND track_id=NEW.track_id AND file_id=NEW.file_id)
+BEGIN SELECT RAISE(ABORT,'invalid playlist file'); END;
+CREATE TRIGGER item_origin BEFORE INSERT ON playlist_items
+WHEN NEW.matched_track_id IS NOT NULL AND NEW.matched_track_id<>NEW.track_id AND NOT EXISTS(
+ SELECT 1 FROM tracks m JOIN tracks t ON t.recording_id=m.recording_id
+ WHERE m.id=NEW.matched_track_id AND t.id=NEW.track_id)
+BEGIN SELECT RAISE(ABORT,'different recording'); END;
+CREATE TRIGGER fixed_item BEFORE UPDATE OF playlist_id,list_kind,copy_id,track_id,file_id,matched_track_id ON playlist_items
+BEGIN SELECT RAISE(ABORT,'replace item explicitly'); END;
+-- Smart refresh replaces last_result only. A file exclusion is scoped to the CUE subtrack.
+CREATE TRIGGER smart_selection BEFORE INSERT ON playlist_items WHEN NEW.list_kind='last_result'
+BEGIN
+ SELECT CASE WHEN EXISTS(
+   SELECT 1 FROM playlist_overrides o JOIN tracks t ON t.id=NEW.track_id
+   LEFT JOIN recordings r ON r.id=t.recording_id
+   WHERE o.playlist_id=NEW.playlist_id AND o.action='exclude' AND
+    ((o.scope='file' AND o.track_id=t.id AND o.file_id=NEW.file_id) OR
+     (o.scope='track' AND o.track_id=t.id) OR o.recording_id=r.id OR o.song_id=r.song_id))
+ THEN RAISE(ABORT,'excluded playlist item') END;
+ SELECT CASE WHEN EXISTS(
+   SELECT 1 FROM playlist_overrides o JOIN playlists p ON p.id=o.playlist_id
+   JOIN tracks pin ON pin.id=o.track_id JOIN tracks t ON t.id=NEW.track_id
+   WHERE p.id=NEW.playlist_id AND o.action='pin'
+   AND (pin.id=t.id OR (p.dedup IN ('recording','song') AND pin.recording_id=t.recording_id)
+        OR (p.dedup='song' AND EXISTS(
+          SELECT 1 FROM recordings a JOIN recordings b ON a.song_id=b.song_id
+          WHERE a.id=pin.recording_id AND b.id=t.recording_id)))
+   AND (o.file_id<>NEW.file_id OR pin.id<>t.id))
+ THEN RAISE(ABORT,'pinned playlist item') END;
+END;
 
 -- Import, durable operations and scheduling.
 CREATE TABLE inboxes (
@@ -857,5 +1009,5 @@ WHEN NEW.state IN ('approved','executing','committed') BEGIN
   AND b.remind_ms>=b.verified_ms+2592000000)
  THEN RAISE(ABORT,'verified original backup required') END;
 END;
-PRAGMA user_version=4;
+PRAGMA user_version=5;
 COMMIT;

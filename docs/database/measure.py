@@ -137,6 +137,26 @@ def measure(db, n, cache):
         json_object('field','TITLE','observed','空を見上げて '||i),'pending'
         FROM seq WHERE i<=?""",(n,n,n//20))
     report(db, "+ track history and changes")
+    q("""INSERT INTO search_aliases SELECT 2*?+i,'別名'||i,'別名'||i,1800000000000
+        FROM seq WHERE i<=?""",(n,a))
+    add("quality_profile",21,"""INSERT INTO quality_profiles
+        SELECT @,'均衡','balanced',1,'{}'""",1)
+    add("playlist",22,"""INSERT INTO playlists(id,name,kind,query_version,query_json,profile_id,
+        scenario,dedup,selection_scope,result_revision,refreshed_ms)
+        SELECT @,'選曲 '||i,'smart',1,'{"where":{"all":[]},"limit":100}',21*#+1,
+        'general','recording','library',1,1800000000000""",(n+99)//100)
+    q("""INSERT INTO playlist_dependencies(playlist_id,topic)
+        SELECT id,'catalog' FROM playlists""")
+    q("""INSERT INTO playlist_items(playlist_id,list_kind,position,copy_id,track_id,file_id)
+        SELECT 22*?+1+(i-1)/100,'last_result',(i-1)%100,3*?+album,7*?+i,8*?+i
+        FROM seq""",(n,)*4)
+    report(db, "+ aliases and playlists")
+    q("""INSERT INTO quality_assessments(copy_id,track_id,file_id,pcm_hash,hash_profile,
+        start_sample,end_sample,source_quality,upsampling,effective_bits,basis_json,assessed_ms)
+        SELECT copy_id,track_id,file_id,pcm_hash,hash_profile,start_sample,end_sample,
+        'unknown','suspected',NULL,'{"method":"demo","version":1}',1800000000000
+        FROM copy_tracks JOIN audio USING(file_id) WHERE track_id%10=0""")
+    report(db, "+ quality assessments")
     if q("PRAGMA foreign_key_check").fetchone() or q("PRAGMA integrity_check").fetchone()!=("ok",):
         raise RuntimeError("integrity check failed")
     # Measure named secondary indexes only. Never change the original test database.
