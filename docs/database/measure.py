@@ -121,13 +121,13 @@ def measure(db, n, cache):
     q("""INSERT INTO ai_providers(id,uuid,mode,adapter,config_ref,model,enabled)
         VALUES(1,randomblob(16),'local','strata','demo','demo',1)""")
     add("job",20,"""INSERT INTO jobs(id,batch_id,target,queue,provider_id,task,state,dedup_key,payload)
-        SELECT @,15*#+1,16*#+i,'local',1,'compare_candidates','done','demo-'||i,'{}'""",a)
+        SELECT @,15*#+1,16*#+i,'local',1,'compare_candidates','pending','demo-'||i,'{}'""",a)
     q("""INSERT INTO ai_runs(id,uuid,job_id,provider_id,mode,route_revision,attempt,stage,model_id,
         prompt_version,policy_version,input_hash,exposure,state,started_ms,finished_ms)
         SELECT i,randomblob(16),20*?+i,1,'local',1,1,'primary','demo','v1','v1',randomblob(32),
-        'local','completed',1800000000000,1800000001000 FROM seq WHERE i<=?""",(n,a))
+        'local','completed',1800000000000+(i-1)*1000,1800000000000+i*1000 FROM seq WHERE i<=?""",(n,a))
     q("""INSERT INTO research_history(target,field,provider,query_hash,run_id,checked_ms,result)
-        SELECT 16*?+i,'title','demo',randomblob(32),i,1800000000000,'found' FROM seq WHERE i<=?""",(n,a))
+        SELECT 16*?+i,'title','demo',randomblob(32),i,1800000000000+i*1000,'found' FROM seq WHERE i<=?""",(n,a))
     report(db, "+ AI and research history")
     q("""INSERT INTO track_provenance(copy_id,track_id,revision,file_id,input_id,source,event,source_hash,recorded_ms)
         SELECT 3*?+album,7*?+i,1,8*?+i,i,'Inbox','import',sha256,1800000000000
@@ -183,6 +183,20 @@ def measure(db, n, cache):
         q("UPDATE archive_runs SET sealed_ms=1800000000004 WHERE id=?",(run,))
     assert q("SELECT count(*) FROM archive_run_items").fetchone()[0]==len(approved)
     report(db, "+ review and submissions")
+    q("INSERT INTO gpu_owner VALUES(1,'text',zeroblob(16),1,'ready',1801000000000)")
+    q("INSERT INTO provider_limits(scope,max_parallel,interval_ms) VALUES('source:demo',1,1000)")
+    for job_id,started,ended,digest in q("SELECT job_id,started_ms,finished_ms,input_hash FROM ai_runs").fetchall():
+        q("""INSERT INTO job_attempts(job_id,generation,session_uuid,worker,route_revision,
+            input_hash,gpu_generation,started_ms,heartbeat_ms,lease_until)
+            VALUES(?,1,zeroblob(16),'worker-1',1,?,1,?,?,?)""",(job_id,digest,started,started,ended+30000))
+        q("""INSERT INTO job_checkpoints(job_id,step,generation,saved_ms,data_json)
+            VALUES(?,'compare',1,?,'{"schema":1,"candidates":3}')""",(job_id,ended))
+        q("UPDATE job_attempts SET finished_ms=?,outcome='completed' WHERE job_id=?",(ended,job_id))
+    q("DELETE FROM gpu_owner")
+    q("""INSERT INTO scheduler_events(session_uuid,job_id,generation,recorded_ms,kind,detail_json)
+        SELECT session_uuid,job_id,generation,finished_ms,'recovered','{}'
+        FROM job_attempts WHERE job_id%10=0""")
+    report(db, "+ scheduler history")
     if q("PRAGMA foreign_key_check").fetchone() or q("PRAGMA integrity_check").fetchone()!=("ok",):
         raise RuntimeError("integrity check failed")
     # Measure named secondary indexes only. Never change the original test database.

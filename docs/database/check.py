@@ -263,7 +263,7 @@ for i, mode in enumerate(("local","api","agent"),1):
 for i, kind in ((29,"job"),(30,"candidate"),(31,"candidate")):
     q("INSERT INTO objects(id,uuid,kind,created_ms) VALUES(?,randomblob(16),?,1)",(i,kind))
 job = """INSERT INTO jobs(id,target,queue,provider_id,task,state,dedup_key,payload)
-         VALUES(29,16,'local',1,'compare_candidates','queued','demo','{}')"""
+         VALUES(29,16,'local',1,'compare_candidates','pending','demo','{}')"""
 reject(job.replace("'local',1","'api',1"),"FOREIGN KEY")
 q(job)
 run = """INSERT INTO ai_runs(id,uuid,job_id,provider_id,mode,route_revision,attempt,stage,
@@ -481,6 +481,91 @@ for pid in (45,46):
     if pid==45:
         assert q("SELECT state FROM plans WHERE id=46").fetchone()==('approved',)
 assert q("SELECT count(*) FROM archive_runs WHERE batch_id=44 AND sealed_ms IS NOT NULL").fetchone()==(2,)
+
+# Only the live generation can finish, refresh checkpoints or hold a resource.
+for jid in range(47,52):
+    q("INSERT INTO objects(id,uuid,kind,created_ms) VALUES(?,randomblob(16),'job',10)",(jid,))
+create_job = """INSERT INTO jobs(id,queue,task,state,dedup_key,resume_policy,payload)
+    VALUES(47,'io','prepare','pending','prepare','confirm','{}')"""
+reject(create_job.replace("'io'","'audio'"),"CHECK")
+reject(create_job.replace("'pending'","'running'"),"worker claim required")
+q(create_job)
+for jid,queue,task,policy in [(48,'audio','align','manual_audio'),(49,'io','publish','confirm'),
+                              (50,'io','fetch','light'),(51,'io','cover','light')]:
+    q("""INSERT INTO jobs(id,queue,task,state,dedup_key,resume_policy,payload)
+        VALUES(?,?,?,'pending',?,?,'{}')""",(jid,queue,task,task,policy))
+reject("UPDATE jobs SET priority=6 WHERE id=47","CHECK")
+reject("UPDATE jobs SET state='running' WHERE id=47","worker claim required")
+reject("UPDATE jobs SET state='retry_wait',wait_reason='network' WHERE id=47","CHECK")
+q("INSERT INTO job_deps VALUES(48,47,'block'),(49,48,'block'),(50,51,'continue')")
+reject("INSERT INTO job_deps VALUES(47,49,'block')","dependency cycle")
+q("UPDATE jobs SET state='failed' WHERE id=51")
+claim_job = """INSERT INTO job_attempts(job_id,generation,session_uuid,worker,route_revision,input_hash,
+    gpu_generation,start_seq,started_ms,heartbeat_ms,lease_until)
+    VALUES({job},{gen},zeroblob(16),'worker',1,zeroblob(32),{gpu},{auth},100,100,200)"""
+
+
+def start(jid, gen=1, gpu="NULL", auth="NULL"):
+    return claim_job.format(job=jid,gen=gen,gpu=gpu,auth=auth)
+
+
+reject(start(49),"not ready")
+q(start(47))
+q(start(50))  # optional predecessor failed
+q("INSERT INTO resource_leases VALUES('disk:1',1,47,1)")
+reject("INSERT INTO resource_leases VALUES('disk:1',1,50,1)","UNIQUE")
+q("INSERT INTO job_checkpoints VALUES(47,'probe',1,140,'{}',NULL,NULL)")
+reject("UPDATE job_checkpoints SET saved_ms=200 WHERE job_id=47","stale checkpoint")
+reject("UPDATE job_attempts SET heartbeat_ms=201,lease_until=300 WHERE job_id=47","expired attempt")
+q("UPDATE job_attempts SET outcome='interrupted',finished_ms=201 WHERE job_id=47")
+assert q("SELECT state FROM jobs WHERE id=47").fetchone()==("recovering",)
+assert not q("SELECT 1 FROM resource_leases").fetchone()
+reject("INSERT INTO resource_leases VALUES('disk:1',1,47,1)","inactive lease")
+q("INSERT INTO resource_leases VALUES('disk:1',1,50,1)")
+q("UPDATE job_attempts SET outcome='paused',finished_ms=175 WHERE job_id=50")
+reject(start(47,2),"not ready")
+q("UPDATE jobs SET state='pending' WHERE id=47")
+reject(start(47),"not ready")
+q(start(47,2).replace("100,100,200","220,220,350"))
+reject("UPDATE job_checkpoints SET saved_ms=235 WHERE job_id=47","stale checkpoint")
+q("UPDATE job_checkpoints SET generation=2,saved_ms=235 WHERE job_id=47")
+reject("UPDATE job_attempts SET heartbeat_ms=150 WHERE job_id=47 AND generation=1","closed or expired")
+q("UPDATE job_attempts SET outcome='completed',finished_ms=240 WHERE job_id=47 AND generation=2")
+
+# GPU availability alone never authorizes a batch. A new app session needs a new click.
+q("INSERT INTO gpu_owner VALUES(1,'audio',zeroblob(16),1,'ready',180)")
+reject("INSERT INTO gpu_owner VALUES(1,'text',zeroblob(16),2,'ready',180)","UNIQUE")
+reject(start(48,gpu=1),"not authorized")
+audio_auth = """INSERT INTO decisions(uuid,target,action,actor,created_ms,change_json)
+    VALUES(randomblob(16),48,'start_audio','user',90,
+    json_object('session',hex(zeroblob(16)),'input',hex(zeroblob(32))))"""
+previous = q(audio_auth.replace("hex(zeroblob(16))","hex(randomblob(16))")).lastrowid
+reject(start(48,1,1,previous),"not authorized")
+manual = q(audio_auth).lastrowid
+audio_start = start(48,1,1,manual)
+reject(audio_start.replace("zeroblob(32)","randomblob(32)"),"not authorized")
+reject(start(48,1,2,manual),"not authorized")
+q("UPDATE gpu_owner SET owner='text'")
+reject(audio_start,"not authorized")
+q("UPDATE gpu_owner SET owner='audio'")
+q(audio_start)
+reject("INSERT INTO job_checkpoints VALUES(48,'align',1,181,'{}',NULL,NULL)","stale checkpoint")
+q("INSERT INTO job_checkpoints VALUES(48,'align',1,150,'{}','temp-1',zeroblob(32))")
+q("UPDATE gpu_owner SET generation=2")
+reject("UPDATE job_attempts SET outcome='completed',finished_ms=155 WHERE job_id=48","stale completion")
+q("UPDATE job_attempts SET outcome='interrupted',finished_ms=155 WHERE job_id=48")
+q("UPDATE jobs SET state='pending' WHERE id=48")
+q("""INSERT INTO decisions(uuid,target,action,actor,created_ms,change_json,reverses)
+    VALUES(randomblob(16),48,'revoke','user',156,'{}',?)""",(manual,))
+reject(start(48,2,2,manual),"not authorized")
+q("UPDATE gpu_owner SET lease_until=400")
+q(start(48,2,2,q(audio_auth).lastrowid).replace("100,100,200","250,250,350"))
+q("UPDATE job_attempts SET outcome='completed',finished_ms=260 WHERE job_id=48 AND generation=2")
+q("DELETE FROM gpu_owner")
+q(start(49).replace("100,100,200","270,270,390"))
+q("UPDATE job_attempts SET outcome='completed',finished_ms=280 WHERE job_id=49")
+reject("INSERT INTO provider_limits(scope,max_parallel,interval_ms) VALUES('site',0,0)","CHECK")
+reject("INSERT INTO scheduler_events VALUES(1,zeroblob(16),47,9,240,'pause','{}')","FOREIGN KEY")
 assert not q("PRAGMA foreign_key_check").fetchall()
 assert q("PRAGMA integrity_check").fetchone() == ("ok",)
 print("PASS:",len(cases),"expected rejections, valid inserts and updates, integrity and foreign keys")

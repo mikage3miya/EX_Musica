@@ -1,4 +1,4 @@
--- EX_Musica physical design draft 7. Run once on an EMPTY musica.db.
+-- EX_Musica physical design draft 8. Run once on an EMPTY musica.db.
 -- Enable foreign keys on every connection. All timestamps are UTC epoch ms.
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -664,13 +664,25 @@ CREATE TABLE jobs (
  id INTEGER PRIMARY KEY REFERENCES objects, batch_id INTEGER REFERENCES batches, target INTEGER REFERENCES objects,
  queue TEXT NOT NULL CHECK(queue IN ('io','local','api','agent','audio')),
  provider_id INTEGER, route_revision INTEGER NOT NULL DEFAULT 1 CHECK(route_revision>0), task TEXT NOT NULL, state TEXT NOT NULL,
- dedup_key TEXT NOT NULL UNIQUE, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
- lease_until INTEGER, input_revision INTEGER, payload TEXT NOT NULL CHECK(json_valid(payload)),
- checkpoint TEXT CHECK(json_valid(checkpoint)), last_error TEXT,
+ dedup_key TEXT NOT NULL UNIQUE, priority INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 0 AND 5),
+ ready_ms INTEGER NOT NULL DEFAULT 0 CHECK(ready_ms>=0), wait_reason TEXT, retry_after_ms INTEGER,
+ resume_policy TEXT NOT NULL DEFAULT 'confirm' CHECK(resume_policy IN ('safety','light','confirm','manual_audio')),
+ attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0), retries INTEGER NOT NULL DEFAULT 0 CHECK(retries>=0),
+ input_revision INTEGER, payload TEXT NOT NULL CHECK(json_valid(payload)), last_error TEXT,
+ CHECK(state IN ('pending','waiting_dependency','waiting_resource','waiting_network','waiting_user',
+       'running','pausing','paused','retry_wait','recovering','completed','failed','cancelled','stale')),
+ CHECK((state='retry_wait')=(retry_after_ms IS NOT NULL)),
+ CHECK(state NOT IN ('waiting_dependency','waiting_resource','waiting_network','waiting_user','paused','retry_wait')
+       OR coalesce(length(trim(wait_reason)),0)>0),
+ CHECK((queue='audio')=(resume_policy='manual_audio')),
  CHECK((provider_id IS NOT NULL)=(queue IN ('local','api','agent'))),
  FOREIGN KEY(provider_id,queue) REFERENCES ai_providers(id,mode)
 ) STRICT;
-CREATE INDEX next_job ON jobs(queue,state,priority DESC,id);
+CREATE INDEX next_job ON jobs(queue,state,priority,id);
+CREATE INDEX retries_due ON jobs(retry_after_ms) WHERE state='retry_wait';
+CREATE TRIGGER initial_job BEFORE INSERT ON jobs
+WHEN NEW.state IN ('running','pausing') OR NEW.attempts<>0
+BEGIN SELECT RAISE(ABORT,'worker claim required'); END;
 CREATE TABLE ai_runs (
  id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16),
  job_id INTEGER NOT NULL REFERENCES jobs, provider_id INTEGER NOT NULL, mode TEXT NOT NULL,
@@ -734,12 +746,129 @@ CREATE INDEX research_lookup ON research_history(target,field,provider,checked_m
 CREATE INDEX research_due ON research_history(next_ms) WHERE next_ms IS NOT NULL;
 CREATE TABLE job_deps (
  job_id INTEGER NOT NULL REFERENCES jobs, requires INTEGER NOT NULL REFERENCES jobs,
+ on_failure TEXT NOT NULL DEFAULT 'block' CHECK(on_failure IN ('block','continue','cancel')),
  PRIMARY KEY(job_id,requires), CHECK(job_id<>requires)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX dependent_jobs ON job_deps(requires);
+CREATE TRIGGER dependency_cycle BEFORE INSERT ON job_deps
+WHEN EXISTS(WITH RECURSIVE upstream(id) AS (
+ SELECT NEW.requires UNION SELECT d.requires FROM job_deps d JOIN upstream u ON d.job_id=u.id)
+ SELECT 1 FROM upstream WHERE id=NEW.job_id)
+BEGIN SELECT RAISE(ABORT,'job dependency cycle'); END;
+CREATE TRIGGER fixed_dependency BEFORE UPDATE ON job_deps
+BEGIN SELECT RAISE(ABORT,'replace dependency'); END;
+-- A GPU reservation coordinates our own requests only. It never controls Strata.
 CREATE TABLE gpu_owner (
- slot INTEGER PRIMARY KEY CHECK(slot=1), owner TEXT NOT NULL, generation INTEGER NOT NULL,
- phase TEXT NOT NULL, lease_until INTEGER NOT NULL
+ slot INTEGER PRIMARY KEY CHECK(slot=1), owner TEXT NOT NULL CHECK(owner IN ('text','audio')),
+ session_uuid BLOB NOT NULL CHECK(length(session_uuid)=16), generation INTEGER NOT NULL CHECK(generation>0),
+ phase TEXT NOT NULL CHECK(phase IN ('preparing','ready','draining','recovering')), lease_until INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE job_attempts (
+ job_id INTEGER NOT NULL REFERENCES jobs, generation INTEGER NOT NULL CHECK(generation>0),
+ session_uuid BLOB NOT NULL CHECK(length(session_uuid)=16), worker TEXT NOT NULL,
+ route_revision INTEGER NOT NULL CHECK(route_revision>0), input_hash BLOB NOT NULL CHECK(length(input_hash)=32),
+ gpu_generation INTEGER, start_seq INTEGER REFERENCES decisions,
+ started_ms INTEGER NOT NULL, heartbeat_ms INTEGER NOT NULL, lease_until INTEGER NOT NULL,
+ finished_ms INTEGER, outcome TEXT CHECK(outcome IN ('completed','failed','paused','cancelled','stale','interrupted')),
+ error_code TEXT, PRIMARY KEY(job_id,generation),
+ CHECK(heartbeat_ms>=started_ms AND lease_until>heartbeat_ms AND finished_ms>=heartbeat_ms),
+ CHECK((outcome IS NULL)=(finished_ms IS NULL))
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX active_worker ON job_attempts(job_id) WHERE outcome IS NULL;
+CREATE UNIQUE INDEX active_gpu_worker ON job_attempts((1)) WHERE gpu_generation IS NOT NULL AND outcome IS NULL;
+CREATE INDEX expired_workers ON job_attempts(lease_until) WHERE outcome IS NULL;
+CREATE TRIGGER claim_job BEFORE INSERT ON job_attempts BEGIN
+ SELECT CASE WHEN NEW.outcome IS NOT NULL OR NOT EXISTS(
+   SELECT 1 FROM jobs j WHERE j.id=NEW.job_id AND j.state='pending'
+   AND j.attempts+1=NEW.generation AND NEW.route_revision=j.route_revision
+   AND (j.queue NOT IN ('local','audio') OR NEW.gpu_generation IS NOT NULL)
+   AND (NEW.gpu_generation IS NULL OR EXISTS(SELECT 1 FROM gpu_owner g
+      WHERE g.generation=NEW.gpu_generation AND g.session_uuid=NEW.session_uuid
+      AND g.phase='ready' AND g.owner=CASE WHEN j.queue='audio' THEN 'audio' ELSE 'text' END
+      AND g.lease_until>NEW.started_ms))
+   AND ((j.queue<>'audio' AND NEW.start_seq IS NULL) OR (j.queue='audio' AND EXISTS(
+      SELECT 1 FROM decisions d WHERE d.seq=NEW.start_seq AND d.actor='user' AND d.target=j.id
+      AND d.action='start_audio' AND json_extract(d.change_json,'$.session')=hex(NEW.session_uuid)
+      AND json_extract(d.change_json,'$.input')=hex(NEW.input_hash)
+      AND NOT EXISTS(SELECT 1 FROM decisions u WHERE u.reverses=d.seq))))
+   AND NOT EXISTS(SELECT 1 FROM job_deps d JOIN jobs p ON p.id=d.requires WHERE d.job_id=j.id
+      AND p.state<>'completed' AND NOT (d.on_failure='continue' AND p.state IN ('failed','cancelled','stale')))
+ ) THEN RAISE(ABORT,'job not ready or not authorized') END;
+END;
+CREATE TRIGGER start_attempt AFTER INSERT ON job_attempts BEGIN
+ UPDATE jobs SET attempts=NEW.generation,state='running',wait_reason=NULL WHERE id=NEW.job_id;
+END;
+CREATE TRIGGER guard_running BEFORE UPDATE ON jobs
+WHEN (NEW.state IN ('running','pausing'))<>EXISTS(SELECT 1 FROM job_attempts WHERE job_id=OLD.id AND outcome IS NULL)
+ OR (NEW.state IN ('running','pausing') AND NOT EXISTS(SELECT 1 FROM job_attempts a
+     WHERE a.job_id=NEW.id AND a.generation=NEW.attempts AND a.route_revision=NEW.route_revision AND a.outcome IS NULL))
+BEGIN SELECT RAISE(ABORT,'worker claim required'); END;
+CREATE TRIGGER attempt_history BEFORE UPDATE ON job_attempts
+WHEN OLD.outcome IS NOT NULL OR OLD.job_id<>NEW.job_id OR OLD.generation<>NEW.generation
+ OR OLD.session_uuid<>NEW.session_uuid OR OLD.worker<>NEW.worker OR OLD.started_ms<>NEW.started_ms
+ OR OLD.input_hash<>NEW.input_hash OR OLD.route_revision<>NEW.route_revision
+ OR OLD.start_seq IS NOT NEW.start_seq OR OLD.gpu_generation IS NOT NEW.gpu_generation
+ OR NEW.heartbeat_ms<OLD.heartbeat_ms OR NEW.heartbeat_ms>=OLD.lease_until
+ OR (NEW.outcome='completed' AND NEW.finished_ms>=OLD.lease_until)
+BEGIN SELECT RAISE(ABORT,'closed or expired attempt'); END;
+CREATE TABLE resource_leases (
+ resource TEXT NOT NULL CHECK(length(trim(resource))>0), slot INTEGER NOT NULL CHECK(slot>0),
+ job_id INTEGER NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(resource,slot),
+ FOREIGN KEY(job_id,generation) REFERENCES job_attempts
+) STRICT, WITHOUT ROWID;
+CREATE INDEX leases_by_worker ON resource_leases(job_id,generation);
+CREATE TRIGGER active_lease BEFORE INSERT ON resource_leases
+WHEN NOT EXISTS(SELECT 1 FROM job_attempts WHERE job_id=NEW.job_id AND generation=NEW.generation AND outcome IS NULL)
+BEGIN SELECT RAISE(ABORT,'inactive lease'); END;
+CREATE TRIGGER fixed_lease BEFORE UPDATE ON resource_leases
+BEGIN SELECT RAISE(ABORT,'release and reacquire'); END;
+CREATE TRIGGER finish_attempt AFTER UPDATE OF outcome ON job_attempts WHEN NEW.outcome IS NOT NULL BEGIN
+ DELETE FROM resource_leases WHERE job_id=NEW.job_id AND generation=NEW.generation;
+ UPDATE jobs SET state=CASE WHEN NEW.outcome='interrupted' THEN 'recovering' ELSE NEW.outcome END,
+   wait_reason=CASE WHEN NEW.outcome='paused' THEN coalesce(NEW.error_code,'paused') END,
+   last_error=NEW.error_code WHERE id=NEW.job_id AND attempts=NEW.generation;
+END;
+CREATE TABLE job_checkpoints (
+ job_id INTEGER NOT NULL, step TEXT NOT NULL, generation INTEGER NOT NULL,
+ saved_ms INTEGER NOT NULL, data_json TEXT NOT NULL CHECK(json_valid(data_json) AND json_type(data_json)='object'),
+ artifact_ref TEXT, artifact_hash BLOB CHECK(length(artifact_hash)=32),
+ PRIMARY KEY(job_id,step), FOREIGN KEY(job_id,generation) REFERENCES job_attempts,
+ CHECK((artifact_ref IS NULL)=(artifact_hash IS NULL))
+) STRICT, WITHOUT ROWID;
+CREATE VIEW live_attempts AS
+ SELECT a.*,CASE WHEN a.gpu_generation IS NULL THEN a.lease_until
+                 ELSE min(a.lease_until,g.lease_until) END AS valid_until
+ FROM job_attempts a JOIN jobs j ON j.id=a.job_id AND j.attempts=a.generation
+ LEFT JOIN gpu_owner g ON g.generation=a.gpu_generation AND g.session_uuid=a.session_uuid
+ WHERE a.outcome IS NULL AND j.state IN ('running','pausing') AND a.route_revision=j.route_revision
+ AND (a.start_seq IS NULL OR NOT EXISTS(SELECT 1 FROM decisions d WHERE d.reverses=a.start_seq))
+ AND (a.gpu_generation IS NULL OR (g.phase IN ('ready','draining')
+      AND g.owner=CASE WHEN j.queue='audio' THEN 'audio' ELSE 'text' END));
+CREATE TRIGGER valid_completion BEFORE UPDATE OF outcome ON job_attempts
+WHEN NEW.outcome='completed' AND NOT EXISTS(SELECT 1 FROM live_attempts a
+ WHERE a.job_id=NEW.job_id AND a.generation=NEW.generation AND NEW.finished_ms<a.valid_until)
+BEGIN SELECT RAISE(ABORT,'stale completion'); END;
+CREATE TRIGGER checkpoint_insert BEFORE INSERT ON job_checkpoints
+WHEN NOT EXISTS(SELECT 1 FROM live_attempts a WHERE a.job_id=NEW.job_id AND a.generation=NEW.generation
+ AND NEW.saved_ms>=a.started_ms AND NEW.saved_ms<a.valid_until)
+BEGIN SELECT RAISE(ABORT,'stale checkpoint'); END;
+CREATE TRIGGER checkpoint_update BEFORE UPDATE ON job_checkpoints
+WHEN OLD.job_id<>NEW.job_id OR OLD.step<>NEW.step OR OLD.saved_ms>NEW.saved_ms
+ OR NOT EXISTS(SELECT 1 FROM live_attempts a WHERE a.job_id=NEW.job_id AND a.generation=NEW.generation
+ AND NEW.saved_ms>=a.started_ms AND NEW.saved_ms<a.valid_until)
+BEGIN SELECT RAISE(ABORT,'stale checkpoint'); END;
+CREATE TABLE provider_limits (
+ scope TEXT PRIMARY KEY CHECK(length(trim(scope))>0), max_parallel INTEGER NOT NULL CHECK(max_parallel>0),
+ interval_ms INTEGER NOT NULL CHECK(interval_ms>=0), failures INTEGER NOT NULL DEFAULT 0 CHECK(failures>=0),
+ next_ms INTEGER, cooldown_ms INTEGER, budget_json TEXT CHECK(json_valid(budget_json) AND json_type(budget_json)='object')
+) STRICT, WITHOUT ROWID;
+CREATE TABLE scheduler_events (
+ id INTEGER PRIMARY KEY, session_uuid BLOB NOT NULL CHECK(length(session_uuid)=16),
+ job_id INTEGER REFERENCES jobs, generation INTEGER, recorded_ms INTEGER NOT NULL,
+ kind TEXT NOT NULL, detail_json TEXT NOT NULL CHECK(json_valid(detail_json) AND json_type(detail_json)='object'),
+ CHECK(generation IS NULL OR job_id IS NOT NULL), FOREIGN KEY(job_id,generation) REFERENCES job_attempts
+) STRICT;
+CREATE INDEX events_by_job ON scheduler_events(job_id,recorded_ms);
 CREATE TABLE sync_queue (
  target INTEGER NOT NULL REFERENCES objects, destination TEXT NOT NULL, revision INTEGER NOT NULL,
  status TEXT NOT NULL, last_error TEXT, PRIMARY KEY(target,destination)
@@ -1119,5 +1248,5 @@ WHEN NEW.state IN ('approved','executing','committed') BEGIN
   AND b.remind_ms>=b.verified_ms+2592000000)
  THEN RAISE(ABORT,'verified original backup required') END;
 END;
-PRAGMA user_version=6;
+PRAGMA user_version=7;
 COMMIT;
