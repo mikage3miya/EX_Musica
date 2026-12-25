@@ -88,8 +88,9 @@ def measure(db, n, cache):
         SELECT 3*?+album,7*?+i,14*?+i,'web','human','auto'
         FROM seq WHERE i<=?""",(n,n,n,v))
     report(db, "+ external LRC metadata")
-    add("batch",15,"INSERT INTO batches SELECT @,'conservative','open',1800000000000,NULL",1)
-    q("INSERT INTO inboxes VALUES(1,randomblob(16),'Inbox',1,120)")
+    add("batch",15,"""INSERT INTO batches(id,mode,name,origin,state,created_ms)
+        SELECT @,'conservative','初回整理','history','open',1800000000000""",1)
+    q("INSERT INTO inboxes(id,uuid,root,watch) VALUES(1,randomblob(16),'Inbox',1)")
     q("""INSERT INTO inputs(id,batch_id,inbox_id,path_key,rel_path,bytes,mtime_ms,sha256,state,original_metadata)
         SELECT i,15*?+1,1,album||'/'||pos,album||'/'||pos||'.flac',25600000,1800000000000,
                randomblob(32),'ready',json_object('title','空を見上げて '||i) FROM seq""",(n,))
@@ -157,6 +158,31 @@ def measure(db, n, cache):
         'unknown','suspected',NULL,'{"method":"demo","version":1}',1800000000000
         FROM copy_tracks JOIN audio USING(file_id) WHERE track_id%10=0""")
     report(db, "+ quality assessments")
+    q("""INSERT INTO review_edits
+        SELECT id,1,1,randomblob(16),'edit','[{"field":"event_name","op":"fill","value":"C105"}]',
+        1800000000000 FROM plans""")
+    q("""INSERT INTO review_holds(target,note,wake_on,created_ms)
+        SELECT id,'確認待ち','evidence',1800000000000 FROM plans WHERE id%10=0""")
+    q("""INSERT INTO ui_workspaces
+        SELECT 'main','main',id,NULL,1,1,'{"filter":"open"}',1800000000000 FROM batches""")
+    # Leave every tenth album on hold. Seal only approved subsets of up to 100.
+    q("""INSERT INTO review_edits
+        SELECT id,2,1,randomblob(16),'discard','[]',1800000000001 FROM plans WHERE id%10<>0""")
+    q("""INSERT INTO decisions(uuid,target,action,change_json,actor,created_ms)
+        SELECT randomblob(16),id,'approve_plan',json_object('snapshot',hex(snapshot_hash)),
+        'user',1800000000002 FROM plans WHERE id%10<>0""")
+    q("""UPDATE plans SET state='approved',approval_seq=(SELECT seq FROM decisions d
+        WHERE d.target=plans.id AND d.action='approve_plan') WHERE id%10<>0""")
+    approved = q("SELECT id,batch_id,snapshot_hash,approval_seq FROM plans WHERE state='approved' ORDER BY id").fetchall()
+    for start in range(0,len(approved),100):
+        part = approved[start:start+100]
+        run = q("""INSERT INTO archive_runs(uuid,batch_id,item_count,created_ms)
+            VALUES(randomblob(16),?,?,1800000000003)""",(part[0][1],len(part))).lastrowid
+        db.executemany("INSERT INTO archive_run_items VALUES(?,?,?,?,?,NULL)",
+                       [(run,p,i,h,d) for i,(p,_,h,d) in enumerate(part)])
+        q("UPDATE archive_runs SET sealed_ms=1800000000004 WHERE id=?",(run,))
+    assert q("SELECT count(*) FROM archive_run_items").fetchone()[0]==len(approved)
+    report(db, "+ review and submissions")
     if q("PRAGMA foreign_key_check").fetchone() or q("PRAGMA integrity_check").fetchone()!=("ok",):
         raise RuntimeError("integrity check failed")
     # Measure named secondary indexes only. Never change the original test database.

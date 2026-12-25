@@ -1,4 +1,4 @@
--- EX_Musica physical design draft 6. Run once on an EMPTY musica.db.
+-- EX_Musica physical design draft 7. Run once on an EMPTY musica.db.
 -- Enable foreign keys on every connection. All timestamps are UTC epoch ms.
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -418,7 +418,8 @@ END;
 -- Import, durable operations and scheduling.
 CREATE TABLE inboxes (
  id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16), root TEXT NOT NULL UNIQUE,
- watch INTEGER NOT NULL CHECK(watch IN (0,1)), stable_seconds INTEGER NOT NULL DEFAULT 120 CHECK(stable_seconds>=0)
+ watch INTEGER NOT NULL CHECK(watch IN (0,1)), stable_seconds INTEGER NOT NULL DEFAULT 120 CHECK(stable_seconds>=0),
+ import_mode TEXT NOT NULL DEFAULT 'inherit' CHECK(import_mode IN ('inherit','conservative','standard'))
 ) STRICT;
 CREATE TABLE rules (
  id INTEGER PRIMARY KEY REFERENCES objects, inbox_id INTEGER REFERENCES inboxes, priority INTEGER NOT NULL,
@@ -442,6 +443,8 @@ CREATE TABLE settings (
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE batches (
  id INTEGER PRIMARY KEY REFERENCES objects, mode TEXT NOT NULL CHECK(mode IN ('dry_run','conservative','standard','verify','restore')),
+ name TEXT CHECK(length(trim(name))>0),
+ origin TEXT NOT NULL DEFAULT 'manual' CHECK(origin IN ('history','inbox','manual','maintenance','system')),
  state TEXT NOT NULL, created_ms INTEGER NOT NULL, completed_ms INTEGER
 ) STRICT;
 CREATE TABLE inputs (
@@ -471,6 +474,86 @@ CREATE TABLE plan_inputs (
  PRIMARY KEY(plan_id,input_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX shared_input ON plan_inputs(input_id);
+CREATE TRIGGER same_input_batch BEFORE INSERT ON plan_inputs
+WHEN (SELECT batch_id FROM plans WHERE id=NEW.plan_id) IS NOT (SELECT batch_id FROM inputs WHERE id=NEW.input_id)
+BEGIN SELECT RAISE(ABORT,'different input batch'); END;
+CREATE TRIGGER immutable_input_link BEFORE UPDATE ON plan_inputs
+BEGIN SELECT RAISE(ABORT,'replace input link'); END;
+-- View state is local to a window, while user edits belong to the target.
+CREATE TABLE ui_workspaces (
+ window_key TEXT PRIMARY KEY CHECK(length(trim(window_key))>0),
+ role TEXT NOT NULL CHECK(role IN ('main','inspector','compare','tasks')),
+ batch_id INTEGER REFERENCES batches, focus_id INTEGER REFERENCES objects,
+ revision INTEGER NOT NULL CHECK(revision>0), layout_version INTEGER NOT NULL CHECK(layout_version>0),
+ state_json TEXT NOT NULL CHECK(json_valid(state_json) AND json_type(state_json)='object'),
+ saved_ms INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER workspace_revision BEFORE UPDATE ON ui_workspaces
+WHEN NEW.window_key<>OLD.window_key OR NEW.revision<>OLD.revision+1
+BEGIN SELECT RAISE(ABORT,'stale workspace'); END;
+CREATE TABLE review_edits (
+ target INTEGER NOT NULL REFERENCES objects, revision INTEGER NOT NULL CHECK(revision>0),
+ base_revision INTEGER NOT NULL CHECK(base_revision>0),
+ group_uuid BLOB NOT NULL CHECK(length(group_uuid)=16),
+ action TEXT NOT NULL CHECK(action IN ('edit','undo','redo','discard','applied')),
+ changes_json TEXT NOT NULL CHECK(json_valid(changes_json) AND json_type(changes_json)='array'),
+ created_ms INTEGER NOT NULL, PRIMARY KEY(target,revision), UNIQUE(group_uuid,target),
+ CHECK((action IN ('discard','applied'))=(json_array_length(changes_json)=0))
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER append_edit BEFORE INSERT ON review_edits
+WHEN NEW.revision<>1+coalesce((SELECT max(revision) FROM review_edits WHERE target=NEW.target),0)
+ OR NOT EXISTS(SELECT 1 FROM objects WHERE id=NEW.target AND revision=NEW.base_revision AND retired_ms IS NULL)
+ OR EXISTS(SELECT 1 FROM plans WHERE id=NEW.target AND state<>'draft')
+ OR EXISTS(SELECT 1 FROM maintenance_plans WHERE id=NEW.target AND state<>'draft')
+BEGIN SELECT RAISE(ABORT,'stale or frozen draft'); END;
+CREATE TRIGGER fixed_edit BEFORE UPDATE ON review_edits
+BEGIN SELECT RAISE(ABORT,'append a new edit'); END;
+CREATE TRIGGER keep_edit BEFORE DELETE ON review_edits
+BEGIN SELECT RAISE(ABORT,'append a new edit'); END;
+CREATE TABLE review_holds (
+ id INTEGER PRIMARY KEY, target INTEGER NOT NULL REFERENCES objects, note TEXT,
+ wake_on TEXT NOT NULL CHECK(wake_on IN ('manual','date','evidence')),
+ remind_ms INTEGER, created_ms INTEGER NOT NULL, released_ms INTEGER,
+ CHECK((wake_on='date')=(remind_ms IS NOT NULL)), CHECK(remind_ms>=created_ms),
+ CHECK(released_ms>=created_ms)
+) STRICT;
+CREATE UNIQUE INDEX one_current_hold ON review_holds(target) WHERE released_ms IS NULL;
+CREATE INDEX due_holds ON review_holds(remind_ms) WHERE released_ms IS NULL AND wake_on='date';
+CREATE VIEW pending_review AS
+ SELECT target FROM review_holds WHERE released_ms IS NULL
+ UNION ALL SELECT e.target FROM review_edits e WHERE e.action NOT IN ('discard','applied')
+ AND e.revision=(SELECT max(revision) FROM review_edits WHERE target=e.target);
+-- A batch may be submitted in multiple independent selections.
+CREATE TABLE archive_runs (
+ id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16),
+ batch_id INTEGER NOT NULL REFERENCES batches, item_count INTEGER NOT NULL CHECK(item_count>0),
+ created_ms INTEGER NOT NULL, sealed_ms INTEGER CHECK(sealed_ms>=created_ms)
+) STRICT;
+CREATE INDEX batch_runs ON archive_runs(batch_id,created_ms);
+CREATE TABLE archive_run_items (
+ run_id INTEGER NOT NULL REFERENCES archive_runs, plan_id INTEGER NOT NULL UNIQUE REFERENCES plans,
+ position INTEGER NOT NULL CHECK(position>=0), snapshot_hash BLOB NOT NULL CHECK(length(snapshot_hash)=32),
+ approval_seq INTEGER REFERENCES decisions, validation_seq INTEGER REFERENCES decisions,
+ PRIMARY KEY(run_id,position)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER new_run BEFORE INSERT ON archive_runs WHEN NEW.sealed_ms IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'new run must be open'); END;
+CREATE TRIGGER add_run_item BEFORE INSERT ON archive_run_items
+WHEN NOT EXISTS(SELECT 1 FROM plans p JOIN archive_runs r ON r.batch_id=p.batch_id
+ WHERE r.id=NEW.run_id AND r.sealed_ms IS NULL AND NEW.position<r.item_count
+ AND p.id=NEW.plan_id AND p.state='approved' AND p.snapshot_hash=NEW.snapshot_hash
+ AND p.approval_seq IS NEW.approval_seq AND p.validation_seq IS NEW.validation_seq
+ AND p.id IN (SELECT id FROM eligible_plans WHERE id=p.id))
+BEGIN SELECT RAISE(ABORT,'invalid submission item'); END;
+CREATE TRIGGER seal_run BEFORE UPDATE ON archive_runs
+WHEN OLD.sealed_ms IS NOT NULL OR NEW.sealed_ms IS NULL OR OLD.id<>NEW.id OR OLD.uuid<>NEW.uuid
+ OR OLD.created_ms<>NEW.created_ms OR OLD.batch_id<>NEW.batch_id OR OLD.item_count<>NEW.item_count
+ OR OLD.item_count<>(SELECT count(*) FROM archive_run_items WHERE run_id=OLD.id)
+BEGIN SELECT RAISE(ABORT,'incomplete or sealed run'); END;
+CREATE TRIGGER immutable_run_item BEFORE UPDATE ON archive_run_items
+BEGIN SELECT RAISE(ABORT,'frozen selection'); END;
+CREATE TRIGGER keep_run_item BEFORE DELETE ON archive_run_items
+BEGIN SELECT RAISE(ABORT,'frozen selection'); END;
 -- One reproducible assessment per plan. Re-scoring creates a new plan.
 CREATE TABLE match_assessments (
  plan_id INTEGER PRIMARY KEY REFERENCES plans, release_id INTEGER NOT NULL REFERENCES releases,
@@ -799,6 +882,12 @@ JOIN releases r ON r.id=p.release_id
 JOIN match_assessments a ON a.plan_id=p.id AND a.release_id=r.id
  AND a.snapshot_hash=p.snapshot_hash AND a.identity_status=r.identity_status
 WHERE b.mode IN ('conservative','standard') AND r.identity_status<>'provisional'
+ AND NOT EXISTS(SELECT 1 FROM pending_review h WHERE h.target=p.id)
+ AND (p.state NOT IN ('executing','committed') OR EXISTS(
+   SELECT 1 FROM archive_run_items x JOIN archive_runs ar ON ar.id=x.run_id
+   WHERE x.plan_id=p.id AND ar.batch_id=p.batch_id AND ar.sealed_ms IS NOT NULL
+   AND x.snapshot_hash=p.snapshot_hash AND x.approval_seq IS p.approval_seq
+   AND x.validation_seq IS p.validation_seq))
  AND (p.copy_id IS NULL OR EXISTS(SELECT 1 FROM copies c WHERE c.id=p.copy_id
       AND c.library_id=p.target_library AND c.release_id=r.id))
  AND p.risk IN ('green','yellow') AND a.grouping_ok=1 AND a.tracks_ok=1
@@ -811,6 +900,9 @@ WHERE b.mode IN ('conservative','standard') AND r.identity_status<>'provisional'
       AND json_extract(d.change_json,'$.snapshot')=hex(p.snapshot_hash)
       AND NOT EXISTS(SELECT 1 FROM decisions undo WHERE undo.reverses=d.seq))
    OR (p.approval_seq IS NULL AND b.mode='standard' AND p.risk='green'
+      AND NOT EXISTS(SELECT 1 FROM plan_inputs pi JOIN inputs i ON i.id=pi.input_id
+          JOIN inboxes ib ON ib.id=i.inbox_id WHERE pi.plan_id=p.id
+          AND (i.batch_id<>p.batch_id OR ib.import_mode='conservative'))
       AND a.album_score>=0.95 AND a.coverage>=0.65 AND a.margin>=0.10
       AND EXISTS(SELECT 1 FROM match_evidence e JOIN candidates k ON k.id=e.candidate_id
          JOIN candidate_evidence ce ON ce.candidate_id=k.id AND ce.evidence_id=e.evidence_id
@@ -837,6 +929,21 @@ WHERE b.mode IN ('conservative','standard') AND r.identity_status<>'provisional'
 CREATE TRIGGER check_plans_INSERT BEFORE INSERT ON plans
 WHEN NEW.state IN ('approved','executing','committed')
 BEGIN SELECT RAISE(ABORT,'draft and assessment required'); END;
+CREATE TRIGGER archive_order BEFORE UPDATE OF state ON plans
+WHEN (NEW.state='executing' AND OLD.state<>'approved')
+ OR (NEW.state='committed' AND OLD.state<>'executing')
+ OR (OLD.state='committed' AND NEW.state<>'committed')
+ OR (OLD.state='executing' AND NEW.state NOT IN ('committed','failed','stale','cancelled'))
+BEGIN SELECT RAISE(ABORT,'invalid archive transition'); END;
+CREATE TRIGGER frozen_selection BEFORE UPDATE ON plans
+WHEN EXISTS(SELECT 1 FROM archive_run_items WHERE plan_id=OLD.id)
+ AND (NEW.batch_id<>OLD.batch_id OR NEW.snapshot_hash<>OLD.snapshot_hash
+ OR NEW.target_library<>OLD.target_library OR NEW.target_dir<>OLD.target_dir
+ OR NEW.release_id IS NOT OLD.release_id OR NEW.risk<>OLD.risk OR NEW.summary_json<>OLD.summary_json
+ OR NEW.approval_seq IS NOT OLD.approval_seq OR NEW.validation_seq IS NOT OLD.validation_seq
+ OR (NEW.copy_id IS NOT OLD.copy_id AND NOT (OLD.copy_id IS NULL AND NEW.state='committed'))
+ OR NEW.state='draft')
+BEGIN SELECT RAISE(ABORT,'frozen selection'); END;
 CREATE TRIGGER check_plans_UPDATE AFTER UPDATE ON plans
 WHEN NEW.state IN ('approved','executing','committed') AND NOT EXISTS(
  SELECT 1 FROM eligible_plans WHERE id=NEW.id)
@@ -984,8 +1091,11 @@ WHEN NEW.state IN ('approved','executing','committed') BEGIN
  SELECT CASE WHEN NEW.blocked=1 OR NOT EXISTS(
   SELECT 1 FROM batches b JOIN releases r ON r.id=NEW.release_id
   WHERE b.id=NEW.batch_id AND b.mode IN ('conservative','standard')
+  AND NOT EXISTS(SELECT 1 FROM pending_review h WHERE h.target=NEW.id)
   AND (NEW.input_id IS NULL OR EXISTS(SELECT 1 FROM inputs i WHERE i.id=NEW.input_id AND i.batch_id=b.id))
   AND ((NEW.approval_seq IS NULL AND b.mode='standard' AND NEW.action='fill'
+        AND NOT EXISTS(SELECT 1 FROM inputs i JOIN inboxes ib ON ib.id=i.inbox_id
+          WHERE i.id=NEW.input_id AND ib.import_mode='conservative')
         AND NEW.match_result='same_spec' AND NEW.overlap=0 AND r.identity_status='confirmed'
         AND json_extract(NEW.scope_json,'$.verified_match')=1
         AND NOT EXISTS(SELECT 1 FROM external_changes x WHERE x.copy_id=NEW.copy_id
@@ -1009,5 +1119,5 @@ WHEN NEW.state IN ('approved','executing','committed') BEGIN
   AND b.remind_ms>=b.verified_ms+2592000000)
  THEN RAISE(ABORT,'verified original backup required') END;
 END;
-PRAGMA user_version=5;
+PRAGMA user_version=6;
 COMMIT;
